@@ -6,7 +6,7 @@ du jeu, les contrôles et la feuille de route, voir `README.md`.
 ## Projet
 
 Jeu de construction + tir à la 3e personne dans le navigateur (genre "build & shoot"),
-projet d'apprentissage non publié. Mode actuel : Free Build solo. Le jeu doit rester une
+projet d'apprentissage non publié. Modes : duel et box fight contre un bot, construction libre. Le jeu doit rester une
 création originale du genre, pas la copie d'un jeu existant.
 
 **Règle d'or du propriétaire : le code doit être le plus professionnel possible.**
@@ -27,8 +27,9 @@ pnpm build        # build de production
 ## Documentation
 
 - `docs/construction.md` : référence du système de construction (grille, emplacements,
-  placement au réticule, appuis, effondrements, édition). **Toute modification des règles de
+  placement, appuis, effondrements, édition). **Toute modification des règles de
   construction doit mettre ce document à jour**, dans le même commit que le code et les tests.
+- `docs/combat.md` : armes, dégâts, déplacement, bot et manches. Même règle.
 
 ## Architecture
 
@@ -36,9 +37,12 @@ pnpm build        # build de production
   exception : `debug.ts`, qui utilise `import.meta.dev`).
 - `app/components/GameCanvas.client.vue` : seul pont Vue <-> moteur. Crée le `Game`,
   l'expose au HUD et appelle `dispose()` au démontage.
-- `app/game/hud.ts` : contrat `HudState`, le SEUL état réactif côté Vue.
-- `app/game/build/BuildGrid.ts`, `build/Structure.ts`, `build/Edit.ts`, `core/Loop.ts`, `utils/random.ts` : logique pure,
-  sans Three.js ni Rapier, couverte par les tests unitaires.
+- `app/game/hud.ts` : contrat `HudState` (état) et `HudEvent` (événements), le SEUL lien avec Vue.
+- `app/game/Arena.ts` : simulation. Elle ne connaît ni clavier, ni caméra, ni HUD, et signale
+  tout par `ArenaEvent`. `Game.ts` traduit ces événements en sons, effets et HUD.
+- Logique pure, sans Three.js ni Rapier, couverte par les tests unitaires : `build/` (`BuildGrid`,
+  `Joints`, `Structure`, `Edit`, `EditGesture`, `EditSurface`, `PieceShapes`, `PieceSurface`, `pieceModel`, `materials`), `combat/` (`items`, `Arsenal`, `Vitals`), `match/`,
+  `settings/settings.ts`, `core/Loop.ts`, `core/bindings.ts`, `utils/random.ts`.
 - Stack : Nuxt 4, Three.js `WebGPURenderer` (import depuis `three/webgpu`, avec fallback
   WebGL2 automatique), Rapier `@dimforge/rapier3d-compat`.
 
@@ -59,25 +63,30 @@ pnpm build        # build de production
   les constantes internes dans des `const` nommées en haut du fichier.
 - **Entrées par actions** : ajouter une touche dans `core/bindings.ts`, puis utiliser
   `input.isHeld(action)` ou `frame.pressed.has(action)`. Toujours des codes physiques
-  (`KeyW`), jamais `event.key` : le propriétaire est en AZERTY.
+  (`KeyW`), jamais `event.key` : le propriétaire est en AZERTY. Jamais Ctrl : Ctrl+W ferme l'onglet.
 - **Pas de `Math.random()` dans le monde ou la génération** : utiliser `createRandom(seed)`,
   pour que la carte reste reproductible.
 - **Injecter Rapier** (`RapierModule`) dans les systèmes plutôt que l'importer partout.
   Les types viennent de `app/game/physics/rapier.ts`.
-- **Placement guidé par le réticule** : `computePlacement` ne dépend que du point visé
-  (`BuildAim.target`, rayon lancé depuis la caméra), des pieds du joueur et de son regard
-  horizontal. Pas de cas particuliers par situation : un nouveau comportement doit découler
-  du point visé, et être couvert par un test.
+- **Placement depuis la case du joueur** : `computePlacement` ne dépend que des pieds, du regard
+  et de la distance libre devant la tête (`BuildAim`). Un mur va sur le bord avant de la
+  case du joueur ; sols, rampes et toits dans l'une des 8 cases autour, ou la sienne. Toute règle ajoutée doit être couverte par un test.
+- **Pas de dérive en pente** : à l'arrêt, le joueur ne bouge plus du tout (`Motor.move`).
 - **Intégrité structurelle** : toute pose passe par `StructureGraph.isSupported`, et toute
   destruction par `BuildSystem.destroy` (qui gère les effondrements). Ne jamais retirer
-  un mesh ou un collider de pièce à la main.
+  un mesh ou un collider de pièce à la main. Les appuis dépendent de la forme éditée (`Joints.ts`).
 - **Le joueur ne doit jamais être placé au contact exact d'une surface** (téléportation,
   apparition) : le character controller Rapier ne sort pas d'une pénétration. Garder un jeu
   (voir `SPAWN_CLEARANCE`, `LIFT_CLEARANCE`). Ne le remonter sur une pièce que si elle
   traverse son corps (`liftHeightAfterPlacing`) : jamais de téléportation sur une pièce
   au-dessus de sa tête.
-- **`PlayerCommand`** est le format d'entrée de la simulation, prévu pour un futur
-  multijoueur. Ne pas faire lire `Input` directement par la simulation.
+- **Formes** : collisions, plan bleu et modèle détaillé (`pieceModel`) d'une pièce viennent tous
+  de `PieceShapes.ts`. Ne pas créer un collider ou une géométrie de pièce autrement.
+- **Éditions** : un mur n'accepte que les formes de `wallCatalogue` (`Edit.ts`). Tout ce qui dépend
+  de la forme d'une pièce posée prend aussi son `EditCode`, jamais son `PieceSpec` seul.
+- **Pose au nom d'un personnage** : toujours par `Arena.buildFor` (coût, dégagement, événement).
+- **`CharacterCommand`** est le format d'entrée de la simulation, commun au joueur et au bot,
+  prévu pour un futur multijoueur. Ne pas faire lire `Input` directement par la simulation.
 
 ### Style et tests
 - **Langues** : identifiants en anglais, commentaires et textes d'interface en français.
@@ -89,6 +98,8 @@ pnpm build        # build de production
 Les tests unitaires ne couvrent pas le rendu ni la physique. Pour ça, utiliser Playwright
 (Chromium pré-installé, voir l'environnement) sur `pnpm dev` :
 
+- La partie est en pause tant que la souris n'est pas verrouillée : dans un test, redéfinir
+  `__game.input.locked` pour renvoyer `true`.
 - `window.__game` donne accès à l'instance en dev (absent en production).
 - En headless, le rendu tourne en logiciel (environ 2 à 4 FPS) : ne pas juger la vitesse
   en temps réel. Arrêter la boucle (`__game.loop.stop()`) et appeler `__game.update(1/60)`

@@ -3,7 +3,7 @@
  * à Rapier. Elle est testée unitairement et pourra être partagée avec un serveur.
  *
  * Le monde est découpé en cases de `tile` x `tile` mètres et en étages de
- * `height` mètres. Trois types de pièces :
+ * `height` mètres. Quatre types de pièces :
  *
  *  - floor : dalle horizontale couvrant une case, à la base d'un étage ;
  *  - wall  : mur vertical posé sur une ARÊTE entre deux cases ;
@@ -51,17 +51,27 @@ export interface Vec3 {
   z: number
 }
 
-/** Données de visée, seules entrées nécessaires au placement d'une pièce. */
+/** Position et regard du joueur, seules entrées nécessaires au placement d'une pièce. */
 export interface BuildAim {
   /** Pieds du joueur. */
   feet: Vec3
-  /** Orientation horizontale de la caméra (radians) : sens des rampes et des murs. */
+  /** Regard horizontal (radians) : donne le côté de la case où l'on construit. */
   yaw: number
-  /**
-   * Point visé au réticule : impact du rayon de visée sur le décor ou une pièce
-   * (légèrement ramené vers la caméra), ou point à portée maximale.
-   */
-  target: Vec3
+  /** Regard vertical (radians, positif vers le haut) : donne l'étage. */
+  pitch: number
+  /** Distance libre devant les yeux, dans l'axe du réticule (m). */
+  clearance: number
+  /** Quarts de tour ajoutés au sens de montée d'une rampe (touche de rotation). */
+  rotation?: number
+}
+
+/** Emplacement voulu, et ce qu'on pose à la place s'il n'a pas d'appui. */
+export interface Placement {
+  readonly spec: PieceSpec
+  /** Replis, par ordre de préférence. */
+  readonly fallbacks: readonly PieceSpec[]
+  /** Demande un clic : ne se pose pas en rafale. */
+  readonly singleClick: boolean
 }
 
 /** Recherche d'une pièce existante par sa clé d'emplacement. */
@@ -77,16 +87,11 @@ const EPSILON = 1e-6
 
 /** Marge pour qu'un joueur posé sur un sol soit compté à l'étage de ce sol. */
 const LEVEL_TOLERANCE = 0.3
-/** On ne construit que dans la case du joueur et ses voisines (en cases). */
-const TILE_REACH = 1
 /** On ne construit qu'à un étage près autour de celui du joueur. */
 const LEVEL_REACH = 1
-/**
- * Sols, toits et rampes (pièces posées sur une limite d'étage) passent à l'étage
- * supérieur quand le point visé dépasse les 3/4 de l'étage courant : regarder un
- * peu vers le haut ne suffit pas, mais sur une rampe on bascule vite au-dessus.
- */
-const UPPER_LEVEL_FRACTION = 0.75
+/** En haut d'une rampe, on reste dans sa case si le bord avant est au moins à cette distance (m). */
+const TURN_REACH = T / 2
+const EYE_HEIGHT = CONFIG.camera.pivotHeight
 
 /** Vecteur (x, z) unitaire de chaque direction. */
 export const DIR_VEC: Readonly<Record<Dir, readonly [number, number]>> = {
@@ -193,23 +198,6 @@ export function rampSpec(cx: number, level: number, cz: number, dir: Dir): Piece
 }
 
 /**
- * Hauteur à laquelle remonter un joueur après la pose de `spec`, ou `null`.
- *
- * Seule une pièce qui TRAVERSE le corps du joueur (surface entre ses pieds et
- * le haut de sa tête) le remonte dessus, pour qu'il ne reste pas coincé dedans.
- * Une pièce entièrement au-dessus de sa tête le laisse libre en dessous.
- */
-export function liftHeightAfterPlacing(
-  spec: PieceSpec,
-  feet: { x: number, y: number, z: number },
-  playerHeight: number,
-): number | null {
-  const surface = walkableSurfaceY(spec, feet.x, feet.z)
-  if (surface === null) return null
-  return surface > feet.y && surface < feet.y + playerHeight ? surface : null
-}
-
-/**
  * Toit en pyramide sur la case (cx, cz), base à la hauteur de l'étage `level`.
  * Il peut coexister avec un sol dans la même case, mais pas avec une rampe.
  */
@@ -230,117 +218,172 @@ export function roofSpec(cx: number, level: number, cz: number): PieceSpec {
   }
 }
 
-/** Hauteur de la ligne médiane d'une rampe au point (x, z). */
-export function rampMidlineY(spec: PieceSpec, x: number, z: number) {
-  const [dx, dz] = DIR_VEC[spec.dir]
-  // Progression le long de la rampe : -T/2 (bas) .. +T/2 (haut).
-  const along = (x - spec.x) * dx + (z - spec.z) * dz
-  return spec.level * H + (along / T + 0.5) * H
-}
-
 /**
- * Hauteur de la surface praticable d'un sol / d'une rampe au point (x, z),
- * ou `null` si le point n'est pas au-dessus de la pièce (ou si c'est un mur).
- */
-export function walkableSurfaceY(spec: PieceSpec, x: number, z: number): number | null {
-  const half = T / 2
-  if (Math.abs(x - spec.x) > half || Math.abs(z - spec.z) > half) return null
-  if (spec.type === 'floor') return spec.y + spec.sy / 2
-  if (spec.type === 'ramp') return rampMidlineY(spec, x, z) + spec.sy
-  if (spec.type === 'roof') {
-    // Pyramide : la hauteur décroît linéairement du sommet vers le bord le plus proche.
-    const fromCenter = Math.max(Math.abs(x - spec.x), Math.abs(z - spec.z)) / half
-    return spec.level * H + spec.sy * (1 - fromCenter)
-  }
-  return null
-}
-
-/**
- * Choisit l'emplacement de la pièce à poser à partir du POINT VISÉ au réticule,
+ * Choisit l'emplacement de la pièce à poser. Tout part de la CASE DU JOUEUR et de son regard,
  * comme dans les jeux du genre :
- *  - la case est celle qui contient le point visé (bornée aux cases voisines) ;
- *  - l'étage dépend de la hauteur du point visé (borné à un étage près), avec la
- *    même règle pour toutes les pièces posées sur une limite d'étage (sol, toit, rampe) ;
- *  - sol / toit : sur la case visée, au sol compris ; un toit visé sur une rampe
- *    se pose au-dessus d'elle ;
- *  - rampe : sur la case visée, montant dans le sens du regard ; si une rampe
- *    montant dans le même sens y est déjà, la nouvelle la prolonge ;
- *  - mur : sur le bord de case, perpendiculaire au regard, le plus proche du point visé.
- *
- * Les comportements usuels en découlent : collé à un mur, le rayon touche le mur
- * et la rampe se pose de notre côté ; viser au-dessus d'un mur pose un toit derrière.
+ *  - mur : sur le bord avant de sa case. Tourner sur soi-même l'enferme donc dans une boîte,
+ *    où qu'il se tienne. Ce mur posé, regarder en diagonale permet de l'élargir ;
+ *  - sol, rampe, toit : dans la case de devant, dans celle en DIAGONALE s'il regarde vers un
+ *    coin, ou dans la sienne si rien d'autre n'est à portée ;
+ *  - étage : celui du joueur, au-dessus en regardant vers le haut. Sur la moitié haute
+ *    d'une rampe (ou en sautant dessus), on construit déjà à l'étage suivant ;
+ *  - une rampe posée depuis une rampe de même sens la prolonge.
  */
-export function computePlacement(type: PieceType, aim: BuildAim, lookup: PieceLookup): PieceSpec {
-  const dir = yawToDir(aim.yaw)
-  const [pcx, pcz] = cellOf(aim.feet.x, aim.feet.z)
-  const playerLevel = levelOf(aim.feet.y)
-
-  // Point visé ramené dans la zone constructible (case du joueur +/- TILE_REACH).
-  const x = clamp(aim.target.x, (pcx - TILE_REACH) * T, (pcx + TILE_REACH + 1) * T - EPSILON)
-  const z = clamp(aim.target.z, (pcz - TILE_REACH) * T, (pcz + TILE_REACH + 1) * T - EPSILON)
-  const [cx, cz] = cellOf(x, z)
-  const level = (raw: number) => clamp(raw, Math.max(0, playerLevel - LEVEL_REACH), playerLevel + LEVEL_REACH)
-
+export function computePlacement(type: PieceType, aim: BuildAim, lookup: PieceLookup): Placement {
+  const sight = sightOf(aim)
   switch (type) {
-    case 'floor':
-      return floorSpec(cx, level(surfaceLevel(aim.target.y)), cz)
+    case 'wall': return placeWall(aim, sight, lookup)
+    case 'ramp': return placeRamp(aim, sight, lookup)
+    case 'floor': {
+      const level = slabLevel(aim, CONFIG.build.upPitch)
+      const cells = targetCells(aim, sight, level, lookup, (cell) => lookup(floorSpec(cell[0], level, cell[1]).key) !== undefined)
+      return placement(cells.map(([x, z]) => floorSpec(x, level, z)))
+    }
     case 'roof': {
-      // La base d'un toit se pose comme un sol : même règle d'étage.
-      const target = roofSpec(cx, level(surfaceLevel(aim.target.y)), cz)
-      // Le volume visé contient déjà une rampe : le toit se pose au-dessus d'elle.
-      if (lookup(target.key)?.type !== 'ramp') return target
-      return roofSpec(cx, target.level + 1, cz)
+      const level = slabLevel(aim, CONFIG.build.roofUpPitch)
+      return placement(targetCells(aim, sight, level, lookup).map(([x, z]) => {
+        const spec = roofSpec(x, level, z)
+        // Une rampe occupe déjà ce volume : le toit se pose au-dessus d'elle.
+        return lookup(spec.key)?.type === 'ramp' ? roofSpec(x, level + 1, z) : spec
+      }))
     }
-    case 'ramp': {
-      const target = rampSpec(cx, level(surfaceLevel(aim.target.y)), cz, dir)
-      const existing = lookup(target.key)
-      if (existing?.type !== 'ramp' || existing.dir !== dir) return target
-      // Une rampe montant dans le même sens est déjà là : on la prolonge.
-      const [fx, fz] = DIR_VEC[dir]
-      return rampSpec(cx + fx, target.level + 1, cz + fz, dir)
-    }
-    case 'wall':
-      return wallFacing(dir, x, z, aim.feet, level(Math.floor(aim.target.y / H)))
   }
+}
+
+type Cell = readonly [cx: number, cz: number]
+
+/** Regard du joueur rapporté à sa case. */
+interface Sight {
+  readonly cell: Cell
+  /** Côté regardé, et côté vers lequel le regard s'en écarte. */
+  readonly facing: Dir
+  readonly side: Dir
+  /** Vrai s'il regarde vers le coin entre ces deux côtés. */
+  readonly diagonal: boolean
+  /** Distances (m) jusqu'aux deux bords, le long de leur axe. */
+  readonly edge: number
+  readonly sideEdge: number
+  /** Part du regard selon chaque axe. */
+  readonly forward: number
+  readonly lateral: number
+}
+
+function sightOf({ feet, yaw, pitch }: BuildAim): Sight {
+  const facing = yawToDir(yaw)
+  const offset = yaw - Math.round(yaw / QUARTER_TURN) * QUARTER_TURN
+  const side = ((facing + (offset > 0 ? 1 : 3)) % 4) as Dir
+  const sideEdge = distanceToEdge(feet, side)
+  const { diagonalAngle, diagonalLean } = CONFIG.build
+  return {
+    cell: cellOf(feet.x, feet.z),
+    facing,
+    side,
+    diagonal: Math.abs(offset) > diagonalAngle + (sideEdge / T - 0.5) * diagonalLean,
+    edge: distanceToEdge(feet, facing),
+    sideEdge,
+    forward: Math.cos(pitch) * Math.cos(offset),
+    lateral: Math.cos(pitch) * Math.abs(Math.sin(offset)),
+  }
+}
+
+function placement([spec, ...fallbacks]: readonly PieceSpec[], singleClick = false): Placement {
+  return { spec: spec!, fallbacks, singleClick }
 }
 
 /**
- * Mur perpendiculaire à `dir`, sur la ligne de grille la plus proche du point
- * (x, z) parmi celles qui ne sont pas derrière le joueur.
+ * Cases visées par un sol, une rampe ou un toit : la meilleure, puis les replis, de la plus
+ * lointaine à celle du joueur. Un mur sur le chemin arrête la visée.
+ * @param isFull Vrai si une case a déjà la pièce : on avance alors, même depuis le fond de la sienne.
  */
-function wallFacing(dir: Dir, x: number, z: number, feet: Vec3, level: number): PieceSpec {
-  const alongX = dir === 1 || dir === 3
-  const [fx, fz] = DIR_VEC[dir]
-  const forward = alongX ? fx : fz
-  const point = alongX ? x : z
-  const player = alongX ? feet.x : feet.z
+function targetCells(
+  aim: BuildAim, sight: Sight, level: number, lookup: PieceLookup, isFull: (cell: Cell) => boolean = () => false,
+): readonly Cell[] {
+  const { cell, facing, side, diagonal, edge, sideEdge, forward, lateral } = sight
+  const walled = ([x, z]: Cell, dir: Dir) => lookup(wallSpec(x, level, z, dir).key) !== undefined
+  const front = neighbor(cell, facing)
+  const beside = neighbor(cell, side)
+  // En longeant un côté, le regard le franchit avant le bord avant.
+  const sideFirst = sideEdge * forward < edge * lateral
 
-  // Les deux lignes de grille qui encadrent le point visé sur l'axe du regard.
-  const before = Math.floor(point / T)
-  // Lignes devant le joueur, de la plus proche de lui à la plus éloignée
-  // (à distance égale du point visé, on garde la plus proche du joueur).
-  const candidates = [before, before + 1]
-    .filter((line) => (line * T - player) * forward > -EPSILON)
-    .sort((a, b) => Math.abs(a * T - player) - Math.abs(b * T - player))
-  // Point visé derrière le joueur : on prend le bord avant de sa propre case.
-  const ownFrontLine = forward > 0 ? Math.floor(player / T) + 1 : Math.floor(player / T)
-  const line = candidates.length === 0
-    ? ownFrontLine
-    : candidates.reduce((best, c) => (Math.abs(c * T - point) < Math.abs(best * T - point) ? c : best))
+  const near = isFull(cell) || CONFIG.build.aimReach * Math.cos(aim.pitch) > edge
+  // Un mur latéral arrête le regard, mais ne ferme pas le passage devant.
+  const clear = isFull(cell) || (sideFirst && walled(cell, side)) || aim.clearance * forward > edge
+  const ahead = near && clear && !walled(cell, facing)
+  if (!diagonal || !near) return ahead ? [front, cell] : [cell]
 
-  // wallSpec attend une case et le côté de cette case : on prend la case
-  // derrière la ligne (côté joueur) et son bord avant.
-  if (alongX) {
-    const [, cz] = cellOf(x, z)
-    return forward > 0 ? wallSpec(line - 1, level, cz, 3) : wallSpec(line, level, cz, 1)
-  }
-  const [cx] = cellOf(x, z)
-  return forward > 0 ? wallSpec(cx, level, line - 1, 2) : wallSpec(cx, level, line, 0)
+  const throughSide = sideFirst && !walled(cell, side) && aim.clearance * lateral > sideEdge
+  const corner = neighbor(front, side)
+  if (throughSide && !walled(beside, facing)) return [corner, beside, cell]
+  if (ahead && !walled(front, side)) return [corner, front, cell]
+  return ahead ? [front, cell] : [cell]
 }
 
-/** Étage d'un sol, de la base d'un toit ou du bas d'une rampe, pour un point visé à la hauteur `y`. */
-function surfaceLevel(y: number) {
-  return Math.floor(y / H + 1 - UPPER_LEVEL_FRACTION)
+function placeWall(aim: BuildAim, { cell, facing, side, diagonal, edge, forward }: Sight, lookup: PieceLookup): Placement {
+  const eyeY = aim.feet.y + EYE_HEIGHT
+  const distance = Math.min(aim.clearance, edge / Math.max(forward, EPSILON))
+  const level = clampLevel(aim, Math.floor((eyeY + Math.sin(aim.pitch) * distance) / H))
+  const wallAt = ([x, z]: Cell, at: number, dir = facing) => wallSpec(x, at, z, dir)
+  const own = wallAt(cell, level)
+  if (lookup(own.key)) {
+    // Le mur de devant est déjà là : on l'élargit vers le côté regardé, sauf depuis une boîte.
+    if (diagonal && !lookup(wallAt(cell, level, side).key)) return placement([wallAt(neighbor(cell, side), level)], true)
+    // Dans une suite de rampes, on protège ensuite le bout de la suivante.
+    const climbs = ([x, z]: Cell, at: number) => {
+      const piece = lookup(volumeKey(x, at, z))
+      return piece?.type === 'ramp' && piece.dir === facing
+    }
+    const next = neighbor(cell, facing)
+    if (climbs(cell, level - 1) && climbs(next, level)) return placement([wallAt(next, level)], true)
+  }
+  // Rien pour le porter : le mur du dessous d'abord, qui portera celui-ci.
+  return placement(level === 0 ? [own] : [own, wallAt(cell, level - 1)])
+}
+
+function placeRamp(aim: BuildAim, sight: Sight, lookup: PieceLookup): Placement {
+  const { cell, facing, side, diagonal } = sight
+  const dir = ((facing + (aim.rotation ?? 0)) % 4) as Dir
+  const playerLevel = levelOf(aim.feet.y)
+  const under = lookup(volumeKey(cell[0], playerLevel, cell[1]))
+  if (under?.type === 'ramp' && under.dir === dir && dir === facing) {
+    const next = neighbor(cell, facing)
+    const cells = diagonal ? [neighbor(next, side), next] : [next]
+    return placement(cells.map(([x, z]) => rampSpec(x, playerLevel + 1, z, dir)))
+  }
+  const level = slabLevel(aim, CONFIG.build.upPitch)
+  // En haut d'une rampe, on a tourné : la suivante se pose au-dessus d'elle, pour monter en spirale.
+  const climbed = lookup(volumeKey(cell[0], level - 1, cell[1]))
+  const turned = climbed?.type === 'ramp' && climbed.dir !== facing && sight.edge > TURN_REACH
+  const free = lookup(volumeKey(cell[0], level, cell[1])) === undefined
+  const cells = turned && free ? [cell] : targetCells(aim, sight, level, lookup)
+  return placement(cells.map(([x, z]) => rampSpec(x, level, z, dir)))
+}
+
+function neighbor([cx, cz]: Cell, dir: Dir): Cell {
+  const [x, z] = DIR_VEC[dir]
+  return [cx + x, cz + z]
+}
+
+/** Distance horizontale des pieds au bord `dir` de leur case. */
+function distanceToEdge({ x, z }: Vec3, dir: Dir) {
+  const [fx, fz] = DIR_VEC[dir]
+  const position = fx === 0 ? z : x
+  const inCell = position - Math.floor(position / T) * T
+  return fx + fz > 0 ? T - inCell : inCell
+}
+
+/** Étage d'une pièce posée sur une limite d'étage (sol, base d'un toit, bas d'une rampe). */
+function slabLevel(aim: BuildAim, upPitch: number) {
+  const { aimReach, downPitch } = CONFIG.build
+  const base = Math.round(aim.feet.y / H)
+  if (aim.pitch > upPitch) return clampLevel(aim, base + 1)
+  // Rien sous le regard, assez bas : on construit à l'étage du dessous.
+  return clampLevel(aim, aim.pitch < -downPitch && aim.clearance > aimReach ? base - 1 : base)
+}
+
+/** On ne construit jamais sous le terrain, ni à plus d'un étage de celui du joueur. */
+function clampLevel({ feet }: BuildAim, level: number) {
+  const playerLevel = levelOf(feet.y)
+  return clamp(level, Math.max(0, playerLevel - LEVEL_REACH), playerLevel + LEVEL_REACH)
 }
 
 function clamp(value: number, min: number, max: number) {

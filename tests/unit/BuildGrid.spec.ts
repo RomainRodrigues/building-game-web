@@ -5,16 +5,14 @@ import {
   computePlacement,
   floorSpec,
   levelOf,
-  liftHeightAfterPlacing,
-  rampMidlineY,
   rampSpec,
   roofSpec,
-  walkableSurfaceY,
   wallSpec,
   yawToDir,
   type BuildAim,
   type PieceLookup,
   type PieceSpec,
+  type PieceType,
   type Vec3,
 } from '../../app/game/build/BuildGrid'
 import { StructureGraph } from '../../app/game/build/Structure'
@@ -29,10 +27,13 @@ function world(...pieces: PieceSpec[]): PieceLookup {
 }
 const empty = world()
 
-/** Joueur au centre de la case (0, 0), au sol, regardant vers -Z, qui vise `target`. */
-function aim(target: Vec3, overrides: Partial<BuildAim> = {}): BuildAim {
-  return { feet: { x: T / 2, y: 0, z: T / 2 }, yaw: 0, target, ...overrides }
+/** Joueur au centre de la case (0, 0), au sol, regardant droit vers -Z sans obstacle. */
+function aim(overrides: Partial<BuildAim> = {}): BuildAim {
+  return { feet: { x: T / 2, y: 0, z: T / 2 }, yaw: 0, pitch: 0, clearance: Infinity, ...overrides }
 }
+const keysOf = (specs: readonly PieceSpec[]) => specs.map(({ key }) => key)
+const at = (z: number, y = 0): Vec3 => ({ x: T / 2, y, z })
+const place = (type: PieceType, overrides: Partial<BuildAim> = {}, lookup = empty) => computePlacement(type, aim(overrides), lookup)
 
 describe('yawToDir', () => {
   it.each([
@@ -81,34 +82,6 @@ describe('wallSpec', () => {
   })
 })
 
-describe('rampSpec / rampMidlineY', () => {
-  it('monte d\'un étage complet dans la direction de la rampe', () => {
-    const ramp = rampSpec(0, 0, 0, 0) // monte vers -Z
-    expect(rampMidlineY(ramp, ramp.x, ramp.z + T / 2)).toBeCloseTo(0)
-    expect(rampMidlineY(ramp, ramp.x, ramp.z)).toBeCloseTo(H / 2)
-    expect(rampMidlineY(ramp, ramp.x, ramp.z - T / 2)).toBeCloseTo(H)
-  })
-
-  it('suit l\'orientation', () => {
-    const east = rampSpec(0, 1, 0, 3) // monte vers +X
-    expect(rampMidlineY(east, east.x + T / 2, east.z)).toBeCloseTo(2 * H)
-  })
-})
-
-describe('walkableSurfaceY', () => {
-  it('renvoie le dessus d\'un sol', () => {
-    const floor = floorSpec(0, 1, 0)
-    expect(walkableSurfaceY(floor, floor.x, floor.z)).toBeCloseTo(H + CONFIG.build.thickness / 2)
-  })
-
-  it('renvoie null hors de la pièce ou pour un mur', () => {
-    const floor = floorSpec(0, 0, 0)
-    expect(walkableSurfaceY(floor, floor.x + T, floor.z)).toBeNull()
-    const wall = wallSpec(0, 0, 0, 0)
-    expect(walkableSurfaceY(wall, wall.x, wall.z)).toBeNull()
-  })
-})
-
 describe('roofSpec', () => {
   it('occupe le même emplacement qu\'une rampe (volume de la case)', () => {
     for (const dir of [0, 1, 2, 3] as const) {
@@ -122,149 +95,218 @@ describe('roofSpec', () => {
     expect(roof.y - roof.sy / 2).toBeCloseTo(H)
     expect(roof.key).not.toBe(floorSpec(0, 1, 0).key)
   })
-
-  it('a une surface en pyramide : sommet au centre, base sur les bords', () => {
-    const roof = roofSpec(0, 1, 0)
-    const ROOF_H = CONFIG.build.roofHeight
-    expect(walkableSurfaceY(roof, roof.x, roof.z)).toBeCloseTo(H + ROOF_H)
-    expect(walkableSurfaceY(roof, roof.x + T / 2, roof.z)).toBeCloseTo(H)
-    expect(walkableSurfaceY(roof, roof.x + T / 4, roof.z - T / 4)).toBeCloseTo(H + ROOF_H / 2)
-  })
-})
-
-describe('liftHeightAfterPlacing', () => {
-  const height = CONFIG.player.height
-  const ramp = rampSpec(0, 0, 0, 0) // monte vers -Z, de z = T (bas) à z = 0 (haut)
-
-  it('remonte le joueur sur une pièce qui traverse son corps', () => {
-    const feet = { x: T / 2, y: 0, z: T - 1 } // près du bas de la rampe
-    const lift = liftHeightAfterPlacing(ramp, feet, height)
-    expect(lift).not.toBeNull()
-    expect(lift!).toBeGreaterThan(0)
-    expect(lift!).toBeLessThan(height)
-  })
-
-  it('ne téléporte pas un joueur qui se trouve SOUS la rampe', () => {
-    const feet = { x: T / 2, y: 0, z: 0.5 } // sous la partie haute
-    expect(liftHeightAfterPlacing(ramp, feet, height)).toBeNull()
-  })
-
-  it('ne fait rien pour un toit au-dessus de la tête, un mur, ou hors de la pièce', () => {
-    expect(liftHeightAfterPlacing(floorSpec(0, 1, 0), { x: T / 2, y: 0, z: T / 2 }, height)).toBeNull()
-    expect(liftHeightAfterPlacing(wallSpec(0, 0, 0, 0), { x: T / 2, y: 0, z: 0 }, height)).toBeNull()
-    expect(liftHeightAfterPlacing(ramp, { x: T * 3, y: 0, z: T / 2 }, height)).toBeNull()
-  })
 })
 
 describe('computePlacement', () => {
-  describe('sol et toit', () => {
-    it('posent sur la case visée, au sol compris', () => {
-      expect(computePlacement('floor', aim({ x: 2.5, y: 0, z: -1 }), empty).key).toBe(floorSpec(0, 0, -1).key)
-      expect(computePlacement('roof', aim({ x: 2.5, y: 0, z: -2.5 }), empty).key).toBe(roofSpec(0, 0, -1).key)
-      expect(computePlacement('roof', aim({ x: 2.5, y: 0, z: 1 }), empty).key).toBe(roofSpec(0, 0, 0).key)
+  describe('mur', () => {
+    it.each([0.2, 1, 2.5, 4.8])('se pose sur le bord avant de sa case, à %f m de ce bord', (z) => {
+      expect(place('wall', { feet: at(z) }).spec.key).toBe(wallSpec(0, 0, 0, 0).key)
     })
 
-    it('restent à l\'étage du joueur quand on regarde à peine vers le haut', () => {
-      expect(computePlacement('floor', aim({ x: 2.5, y: 2.4, z: -1 }), empty).level).toBe(0)
+    it('enferme le joueur en tournant sur soi-même, où qu\'il soit dans la case', () => {
+      const feet = { x: 0.7, y: 0, z: 4.2 }
+      const keys = [0, 1, 2, 3].map((turn) => place('wall', { feet, yaw: (turn * Math.PI) / 2 }).spec.key)
+      expect(keys).toEqual(([0, 1, 2, 3] as const).map((dir) => wallSpec(0, 0, 0, dir).key))
     })
 
-    it('montent d\'un étage quand on vise en hauteur', () => {
-      expect(computePlacement('floor', aim({ x: 2.5, y: 4.5, z: 2.5 }), empty).key).toBe(floorSpec(0, 1, 0).key)
-      expect(computePlacement('roof', aim({ x: 2.5, y: 5, z: 2.5 }), empty).key).toBe(roofSpec(0, 1, 0).key)
+    it('passe à l\'étage du dessus quand le regard dépasse le haut du mur', () => {
+      expect(place('wall', { pitch: 0.4 }).spec.level).toBe(0)
+      expect(place('wall', { pitch: 0.9 }).spec.level).toBe(1)
+      expect(place('wall', { pitch: 1.5 }).spec.level).toBe(1)
     })
 
-    it('suivent la même règle d\'étage : sur une rampe, ils passent au-dessus de la tête', () => {
-      const onRamp = aim({ x: 2.5, y: 3.2, z: -2 }, { feet: { x: 2.5, y: 2, z: -2.5 } })
-      const ramp = rampSpec(0, 0, -1, 0)
-      expect(computePlacement('floor', onRamp, world(ramp)).key).toBe(floorSpec(0, 1, -1).key)
-      expect(computePlacement('roof', onRamp, world(ramp)).key).toBe(roofSpec(0, 1, -1).key)
+    it('se pose sous le bout de la rampe qu\'on monte, au-dessus en levant les yeux', () => {
+      const feet = at(2.5, 2.2)
+      expect(place('wall', { feet, clearance: 2.2 }).spec.key).toBe(wallSpec(0, 0, 0, 0).key)
+      expect(place('wall', { feet, pitch: 0.3 }).spec.key).toBe(wallSpec(0, 1, 0, 0).key)
+    })
+  })
+
+  it('dans une suite de rampes, un mur se pose d\'abord devant soi, puis au bout de la suivante', () => {
+    const ramps = [rampSpec(0, 0, 0, 0), rampSpec(0, 1, -1, 0)]
+    const front = wallSpec(0, 1, 0, 0)
+    // Où qu'on soit sur sa rampe, en regardant vers le haut.
+    for (const [z, y] of [[0.5, 3.8], [2.5, 2.1], [4, 0.9]] as const) {
+      const looking = { feet: at(z, y), pitch: 0.45 }
+      expect(place('wall', looking, world(...ramps))).toMatchObject({ spec: { key: front.key }, singleClick: false })
+      expect(place('wall', looking, world(...ramps, front))).toMatchObject({ spec: { key: wallSpec(0, 1, -1, 0).key }, singleClick: true })
+    }
+  })
+
+  it('un mur sans appui se rabat sur l\'étage du dessous, qui le portera', () => {
+    const { fallbacks } = place('wall', { feet: at(1, 4.2), yaw: Math.PI / 2 })
+    expect(keysOf(fallbacks)).toEqual([wallSpec(0, 0, 0, 1).key])
+  })
+
+  describe('sol', () => {
+    it('se pose devant, ou à ses pieds si on regarde en bas ou depuis le fond de sa case', () => {
+      expect(place('floor').spec.key).toBe(floorSpec(0, 0, -1).key)
+      expect(place('floor', { pitch: -1, clearance: 2.1 }).spec.key).toBe(floorSpec(0, 0, 0).key)
+      expect(place('floor', { feet: at(4.5) }).spec.key).toBe(floorSpec(0, 0, 0).key)
     })
 
-    it('posent le toit au-dessus d\'une rampe visée, relié à elle', () => {
-      const ramp = rampSpec(0, 0, -1, 0)
-      const roof = computePlacement('roof', aim({ x: 2.5, y: 1, z: -2.5 }), world(ramp))
-      expect(roof.key).toBe(roofSpec(0, 1, -1).key)
+    it('se rabat sur sa propre case si la suivante est dans le vide', () => {
+      expect(place('floor', { feet: at(1, H + 0.1) })).toMatchObject({
+        spec: { key: floorSpec(0, 1, -1).key }, fallbacks: [{ key: floorSpec(0, 1, 0).key }],
+      })
+    })
+
+    it('avance si sa case a déjà un sol, sauf derrière un mur', () => {
+      const floor = floorSpec(0, 0, 0)
+      expect(place('floor', { feet: at(4.5) }, world(floor)).spec.key).toBe(floorSpec(0, 0, -1).key)
+      expect(place('floor', { feet: at(4.5) }, world(floor, wallSpec(0, 0, 0, 0))).spec.key).toBe(floor.key)
+    })
+
+    it('se pose au-dessus de la tête en levant les yeux, ou sur la moitié haute d\'une rampe', () => {
+      expect(place('floor', { pitch: 1.3 }).spec.key).toBe(floorSpec(0, 1, 0).key)
+      expect(place('floor', { feet: at(4, 1) }).spec.level).toBe(0)
+      expect(place('floor', { feet: at(1, 3.2) }).spec.level).toBe(1)
+    })
+
+    it('descend d\'un étage en regardant dans le vide', () => {
+      expect(place('floor', { feet: at(1, H + 0.1), pitch: -1.2 }).spec.level).toBe(0)
+      expect(place('floor', { feet: at(1, H + 0.1), pitch: -1.2, clearance: 1.9 }).spec.level).toBe(1)
+    })
+  })
+
+  describe('toit', () => {
+    it('couvre sa boîte dès qu\'on lève un peu les yeux', () => {
+      const boxed = { pitch: 0.3, clearance: 2.4 }
+      expect(place('roof', boxed).spec.key).toBe(roofSpec(0, 1, 0).key)
+      expect(place('roof', { ...boxed, pitch: 0 }).spec.key).toBe(roofSpec(0, 0, 0).key)
+    })
+
+    it('se pose au-dessus d\'une rampe, relié à elle', () => {
+      const ramp = rampSpec(0, 0, 0, 0)
+      const roof = place('roof', { feet: at(4, 1), clearance: 2 }, world(ramp)).spec
+      expect(roof.key).toBe(roofSpec(0, 1, 0).key)
       const graph = new StructureGraph()
       graph.add(ramp)
       expect(graph.isSupported(roof)).toBe(true)
     })
-
-    it('permettent de poser un toit par-dessus un mur, dans la case derrière', () => {
-      expect(computePlacement('roof', aim({ x: 2.5, y: 4.5, z: -1 }), empty).key).toBe(roofSpec(0, 1, -1).key)
-    })
   })
 
   describe('rampe', () => {
-    it('se pose sur la case visée, montant dans le sens du regard', () => {
-      expect(computePlacement('ramp', aim({ x: 2.5, y: 0.8, z: -2.5 }), empty).key).toBe(rampSpec(0, 0, -1, 0).key)
-      const east = computePlacement('ramp', aim({ x: 7.5, y: 0.8, z: 2.5 }, { yaw: -Math.PI / 2 }), empty)
-      expect(east.key).toBe(rampSpec(1, 0, 0, 3).key)
-      expect(east.dir).toBe(3)
+    it('monte dans le sens du regard, devant soi', () => {
+      expect(place('ramp').spec).toMatchObject({ key: rampSpec(0, 0, -1, 0).key, dir: 0 })
+      expect(place('ramp', { yaw: -Math.PI / 2 }).spec).toMatchObject({ key: rampSpec(1, 0, 0, 3).key, dir: 3 })
     })
 
-    it('se pose dans la case du joueur quand il est collé à un mur', () => {
-      // Le rayon touche le mur (z = 0) et le point visé est ramené du côté du joueur.
-      const spec = computePlacement('ramp', aim({ x: 2.5, y: 1.5, z: 0.05 }), world(wallSpec(0, 0, 0, 0)))
-      expect(spec.key).toBe(rampSpec(0, 0, 0, 0).key)
+    it('se pose dans sa case devant un mur, ou depuis le fond de la case', () => {
+      expect(place('ramp', { feet: at(2), clearance: 1.9 }).spec.key).toBe(rampSpec(0, 0, 0, 0).key)
+      expect(place('ramp', { feet: at(4) }).spec.key).toBe(rampSpec(0, 0, 0, 0).key)
     })
 
-    it('ne prolonge pas un toit : l\'emplacement est occupé', () => {
-      const roof = roofSpec(0, 0, -1)
-      expect(computePlacement('ramp', aim({ x: 2.5, y: 0.8, z: -2.5 }), world(roof)).key).toBe(roof.key)
+    it('tourne par quarts de tour sans changer de case', () => {
+      expect(place('ramp', { rotation: 1 }).spec).toMatchObject({ key: rampSpec(0, 0, -1, 0).key, dir: 1 })
     })
 
-    it('prolonge une rampe déjà présente dans le même sens', () => {
-      const existing = rampSpec(0, 0, -1, 0)
-      expect(computePlacement('ramp', aim({ x: 2.5, y: 0.8, z: -2.5 }), world(existing)).key).toBe(rampSpec(0, 1, -2, 0).key)
-    })
-
-    it('enchaîne vers le haut pendant une montée ("ramp rush")', () => {
-      const current = rampSpec(0, 0, -1, 0)
-      const climbing = aim({ x: 2.5, y: 3.4, z: -6 }, { feet: { x: 2.5, y: 2, z: -2.5 } })
-      const next = computePlacement('ramp', climbing, world(current))
-      expect(next.key).toBe(rampSpec(0, 1, -2, 0).key)
+    it.each([4.9, 3, 1, 0.1])('prolonge la rampe qu\'on monte, à %f m du bord', (z) => {
+      const current = rampSpec(0, 0, 0, 0)
+      const next = place('ramp', { feet: at(z, (T - z) * (H / T) + 0.1), clearance: 2.2 }, world(current)).spec
+      expect(next.key).toBe(rampSpec(0, 1, -1, 0).key)
       const graph = new StructureGraph()
       graph.add(current)
       expect(graph.isSupported(next)).toBe(true)
     })
-  })
 
-  describe('mur', () => {
-    it('se pose sur le bord avant de la case du joueur quand on vise devant soi', () => {
-      expect(computePlacement('wall', aim({ x: 2.5, y: 0, z: 1 }), empty).key).toBe(wallSpec(0, 0, 0, 0).key)
-      // À égalité, la ligne la plus proche du joueur l'emporte.
-      expect(computePlacement('wall', aim({ x: 2.5, y: 1, z: -2.5 }), empty).key).toBe(wallSpec(0, 0, 0, 0).key)
-    })
-
-    it('se pose plus loin quand on vise plus loin', () => {
-      expect(computePlacement('wall', aim({ x: 2.5, y: 1, z: -4 }), empty).key).toBe(wallSpec(0, 0, -1, 0).key)
-    })
-
-    it('n\'est jamais posé derrière le joueur', () => {
-      const atBack = aim({ x: 2.5, y: 1, z: 2.5 }, { feet: { x: 2.5, y: 0, z: 4.5 } })
-      expect(computePlacement('wall', atBack, empty).key).toBe(wallSpec(0, 0, 0, 0).key)
-    })
-
-    it('se pose au bout d\'une rampe en visant devant, au-dessus en visant haut', () => {
-      const onRamp = { feet: { x: 2.5, y: 2, z: -2.5 } }
-      expect(computePlacement('wall', aim({ x: 2.5, y: 2.8, z: -6 }, onRamp), empty).key).toBe(wallSpec(0, 0, -1, 0).key)
-      expect(computePlacement('wall', aim({ x: 2.5, y: 5, z: -6 }, onRamp), empty).key).toBe(wallSpec(0, 1, -1, 0).key)
-    })
-
-    it('suit l\'orientation du regard', () => {
-      const west = computePlacement('wall', aim({ x: 1, y: 1, z: 2.5 }, { yaw: Math.PI / 2 }), empty)
-      expect(west.key).toBe(wallSpec(0, 0, 0, 1).key)
+    it('tourne à l\'étage suivant dans la même case en sautant en haut d\'une rampe ("90")', () => {
+      const current = rampSpec(0, 0, 0, 0)
+      const spec = place('ramp', { feet: { x: 3.5, y: 4.2, z: 1 }, yaw: Math.PI / 2 }, world(current)).spec
+      expect(spec).toMatchObject({ key: rampSpec(0, 1, 0, 1).key, dir: 1 })
+      // Tout près du bord, on part au contraire vers la case suivante.
+      const leaving = place('ramp', { feet: { x: 1, y: 4.2, z: 1 }, yaw: Math.PI / 2 }, world(current)).spec
+      expect(leaving.key).toBe(rampSpec(-1, 1, 0, 1).key)
     })
   })
 
   describe('portée', () => {
-    it('limite la case aux voisines de celle du joueur', () => {
-      expect(computePlacement('floor', aim({ x: 2.5, y: 0, z: -30 }), empty).key).toBe(floorSpec(0, 0, -1).key)
+    it('vise la case de devant depuis presque toute la case', () => {
+      const { aimReach } = CONFIG.build
+      for (const type of ['floor', 'ramp', 'roof'] as const) {
+        expect(place(type, { feet: at(aimReach - 0.1) }).spec.z).toBe(-T / 2)
+        expect(place(type, { feet: at(aimReach + 0.1) }).spec.z).toBe(T / 2)
+      }
     })
 
-    it('limite l\'étage à un étage près autour du joueur', () => {
-      expect(computePlacement('floor', aim({ x: 2.5, y: 40, z: 2.5 }), empty).level).toBe(1)
-      expect(computePlacement('floor', aim({ x: 2.5, y: -10, z: 2.5 }), empty).level).toBe(0)
+    it('ne dépend pas de l\'angle : même portée en regardant de biais', () => {
+      expect(place('floor', { feet: at(3.8), yaw: 0.4 }).spec.key).toBe(floorSpec(0, 0, -1).key)
+    })
+  })
+
+  describe('diagonale', () => {
+    const turn = Math.PI / 2
+    const corners = [
+      [0.5, -1, -1], [1.5, -1, 1], [2.5, 1, 1], [3.5, 1, -1],
+    ] as const
+
+    it.each(corners)('atteint les 4 cases en coin (%f quart de tour)', (quarters, cx, cz) => {
+      // Un peu avant et un peu après 45° : la case ne change pas.
+      for (const nudge of [-0.2, -0.01, 0.01, 0.2]) {
+        const yaw = quarters * turn + nudge
+        expect(place('floor', { yaw }).spec.key).toBe(floorSpec(cx, 0, cz).key)
+        expect(place('ramp', { yaw }).spec.key).toBe(rampSpec(cx, 0, cz, 0).key)
+        expect(place('roof', { yaw }).spec.key).toBe(roofSpec(cx, 0, cz).key)
+      }
+    })
+
+    it('est accessible de partout à portée, plus facilement près du côté visé', () => {
+      const cellAt = (x: number, yaw: number) => place('floor', { feet: { x, y: 0, z: 2 }, yaw }).spec.key
+      const [front, corner] = [floorSpec(0, 0, -1).key, floorSpec(-1, 0, -1).key]
+      for (const x of [0.3, 2.5, 4.7]) {
+        expect(cellAt(x, 0.75)).toBe(corner)
+        // Un léger écart ne fait jamais quitter l'axe.
+        expect(cellAt(x, 0.2)).toBe(front)
+      }
+      expect(cellAt(0.3, 0.4)).toBe(corner)
+      expect(cellAt(4.7, 0.6)).toBe(front)
+    })
+
+    it('garde le sens de montée du côté regardé', () => {
+      expect(place('ramp', { yaw: 0.7 }).spec).toMatchObject({ key: rampSpec(-1, 0, -1, 0).key, dir: 0 })
+      expect(place('ramp', { yaw: 0.9 }).spec).toMatchObject({ key: rampSpec(-1, 0, -1, 1).key, dir: 1 })
+    })
+
+    it('se rabat dans le vide sur la case traversée, puis sur la sienne', () => {
+      const up = H + 0.1
+      const ahead = place('floor', { feet: { x: 2.5, y: up, z: 1 }, yaw: 0.7 })
+      expect(keysOf([ahead.spec, ...ahead.fallbacks])).toEqual([floorSpec(-1, 1, -1), floorSpec(0, 1, -1), floorSpec(0, 1, 0)].map(({ key }) => key))
+      const along = place('floor', { feet: { x: 0.5, y: up, z: 3 }, yaw: 0.7 })
+      expect(keysOf([along.spec, ...along.fallbacks])).toEqual([floorSpec(-1, 1, -1), floorSpec(-1, 1, 0), floorSpec(0, 1, 0)].map(({ key }) => key))
+    })
+
+    it('ne passe pas à travers un mur', () => {
+      const [north, west] = [wallSpec(0, 0, 0, 0), wallSpec(0, 0, 0, 1)]
+      const corner = { feet: { x: 2.5, y: 0, z: 2 }, yaw: 0.7 }
+      // Mur devant : le regard s'y arrête.
+      expect(place('floor', { ...corner, clearance: 2.4 }, world(north)).spec.key).toBe(floorSpec(0, 0, 0).key)
+      // Mur entre la case de devant et celle en coin : on construit devant.
+      expect(place('floor', corner, world(wallSpec(0, 0, -1, 1))).spec.key).toBe(floorSpec(0, 0, -1).key)
+      // En longeant un mur latéral, devant reste accessible.
+      const hugging = { feet: { x: 0.4, y: 0, z: 2 }, yaw: 0.4, clearance: 0.8 }
+      expect(place('floor', hugging, world(west)).spec.key).toBe(floorSpec(-1, 0, -1).key)
+      expect(place('floor', hugging, world(west, wallSpec(0, 0, -1, 1))).spec.key).toBe(floorSpec(0, 0, -1).key)
+    })
+
+    it('élargit une montée de rampes', () => {
+      const current = rampSpec(0, 0, 0, 0)
+      const feet = at(1, 3.3)
+      const { spec, fallbacks } = place('ramp', { feet, yaw: 0.6 }, world(current))
+      expect(keysOf([spec, ...fallbacks])).toEqual([rampSpec(-1, 1, -1, 0).key, rampSpec(0, 1, -1, 0).key])
+      const graph = new StructureGraph()
+      graph.add(current)
+      expect(graph.isSupported(spec)).toBe(false)
+      graph.add(fallbacks[0]!)
+      expect(graph.isSupported(spec)).toBe(true)
+    })
+
+    it('élargit un mur déjà posé, d\'un clic seulement', () => {
+      const front = wallSpec(0, 0, 0, 0)
+      expect(place('wall', { yaw: 0.7 })).toMatchObject({ spec: { key: front.key }, singleClick: false })
+      expect(place('wall', { yaw: 0.7 }, world(front))).toMatchObject({ spec: { key: wallSpec(-1, 0, 0, 0).key }, singleClick: true })
+      expect(place('wall', { yaw: -0.7 }, world(front)).spec.key).toBe(wallSpec(1, 0, 0, 0).key)
+      // Dans une boîte, un mur de côté l'empêche.
+      expect(place('wall', { yaw: 0.7 }, world(front, wallSpec(0, 0, 0, 1))).spec.key).toBe(front.key)
     })
   })
 })

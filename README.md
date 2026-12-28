@@ -1,7 +1,12 @@
 # Build Arena
 
 Un jeu de construction + tir à la 3e personne **dans le navigateur**, projet d'apprentissage
-(non publié). Mode actuel : **Free Build** en solo.
+(non publié). Trois modes en solo :
+
+- **Duel 1v1** contre un rival qui construit, édite et se soigne, dans une zone qui
+  rétrécit. Premier à 5 manches, trois niveaux.
+- **Box Fight** : chacun commence dans sa boîte, à deux cases de l'autre.
+- **Construction libre** : tout est illimité, avec des cibles d'entraînement.
 
 ## Lancer le jeu
 
@@ -10,25 +15,31 @@ pnpm install
 pnpm dev
 ```
 
-Puis ouvrir http://localhost:3000 → **Free Build** → cliquer pour verrouiller la souris.
+Puis ouvrir http://localhost:3000, choisir un mode et cliquer sur **Jouer**.
 
-| Action | Touche |
-|---|---|
-| Se déplacer | ZQSD (AZERTY) / WASD (QWERTY) — touches physiques |
-| Sauter / Sprint | Espace / Maj |
-| Construire (maintenir = turbo) | Clic gauche |
-| Choisir mur / sol / rampe / toit | 1 / 2 / 3 / 4 ou molette |
-| Ranger les pièces | X |
-| Détruire la pièce visée | Clic droit |
-| Éditer la pièce visée (portes, fenêtres…) | G, puis clic sur les tuiles à retirer, G pour valider, clic droit pour réinitialiser |
-| Pause | Échap |
+Touches par défaut (positions QWERTY ; le jeu affiche celles de ton clavier). Tout se
+change dans **Réglages et touches**.
 
-Astuce : la pièce se pose là où vise le réticule. Vise le sol pour poser au sol, vise plus
-haut pour monter, vise au-dessus d'un mur pour construire derrière. Une pièce doit être
-reliée au sol, sinon l'aperçu est rouge.
+| Action | QWERTY | AZERTY |
+|---|---|---|
+| Se déplacer / sauter / sprinter | WASD / Espace / Maj | ZQSD / Espace / Maj |
+| S'accroupir, glisser en sprint | F | F |
+| Mur / sol / rampe / toit | Z / X / C / V | W / X / C / V |
+| Armes / construction | Q | A |
+| Tirer, construire (maintenir = turbo) | Clic gauche | Clic gauche |
+| Viser, ou changer de matériau | Clic droit | Clic droit |
+| Recharger, ou tourner la rampe | R | R |
+| Éditer sa pièce visée | G | G |
+| Ouvrir ou fermer une porte | E | E |
+| Pioche, armes, bouclier | 1 à 6, molette | 1 à 6, molette |
+| Supprimer une pièce (construction libre) | T | T |
+| Pause | Échap | Échap |
+
+Les boutons latéraux de la souris posent aussi mur et rampe.
 
 Le fonctionnement complet des constructions (grille, emplacements, placement, appuis,
-effondrements) est décrit dans [`docs/construction.md`](docs/construction.md).
+effondrements) est décrit dans [`docs/construction.md`](docs/construction.md), et celui des armes, du
+rival et des manches dans [`docs/combat.md`](docs/combat.md).
 
 ## Scripts
 
@@ -55,36 +66,37 @@ sur chaque pull request.
 
 ```
 app/
-  pages/                    index (menu), play (jeu)
+  pages/                    index (menu), play (jeu, ?mode=duel&bot=normal)
   components/
     GameCanvas.client.vue   pont Vue <-> moteur (crée / détruit le Game)
     GameHud.vue             HUD + menu pause (Vue pur)
+    SettingsPanel.vue       réglages et touches
   game/                     moteur 100 % TypeScript, aucune dépendance à Vue
-    Game.ts                 orchestrateur : tick de simulation + frame de rendu
-    config.ts               TOUTES les constantes de gameplay (aucun nombre magique ailleurs)
+    Game.ts                 relie entrées, simulation, manches et présentation
+    Arena.ts                simulation : physique, constructions, personnages, événements
+    config.ts               constantes de gameplay
     hud.ts                  contrat de données moteur -> Vue
-    core/Loop.ts            boucle à pas fixe (60 ticks/s) + interpolation
-    core/Input.ts           clavier/souris par actions, pointer lock
-    core/bindings.ts        actions -> touches physiques
-    world/                  ciel, lumière, sol, décor, textures procédurales
-    player/                 joueur (Rapier), caméra 3e personne, avatar
-    build/BuildGrid.ts      règles de la grille (PURES, testées, partageables avec un serveur)
-    build/Structure.ts      intégrité structurelle : appuis et effondrements (PURE, testée)
-    build/Edit.ts           édition : grilles de tuiles, sélections valides (PURE, testée)
-    build/EditSystem.ts     mode édition : sélection, validation, affichage de la grille
-    build/BuildSystem.ts    aperçu, pose, destruction des pièces
-    utils/random.ts         aléatoire déterministe (carte identique à chaque partie)
+    core/                   boucle à pas fixe, entrées par actions, touches
+    settings/               réglages sauvegardés, noms des touches
+    characters/             personnage (déplacement, vie, équipement) et avatar animé
+    combat/                 armes, équipement, vie (PURS, testés), tirs
+    build/                  grille, appuis, édition, formes, matériaux (PURS, testés), rendu
+    ai/Bot.ts               rival
+    match/                  manches et modes (PURS, testés)
+    player/                 caméra 3e personne
+    world/                  ciel, île, décors destructibles, textures procédurales
+    fx/, audio/             effets visuels, sons synthétisés
 tests/unit/                 tests Vitest de la logique pure
 ```
 
 Principes :
 
 1. **La boucle de jeu ne passe jamais par la réactivité Vue.** Le moteur pousse un petit
-   objet `HudState` ~4 fois/s ; tout le reste vit dans des objets JS classiques.
+   objet `HudState` ~10 fois/s ; tout le reste vit dans des objets JS classiques.
 2. **Simulation à pas fixe** (60 Hz) séparée du rendu (interpolé) : comportement identique
    quel que soit l'écran (60/144 Hz).
-3. **Entrées → commande → simulation** (`PlayerCommand`) : c'est exactement le format qu'on
-   enverrait à un serveur si on ajoute un multijoueur un jour.
+3. **Entrées → commande → simulation** (`CharacterCommand`) : joueur et bot produisent le
+   même format, celui qu'on enverrait à un serveur en multijoueur.
 4. **Logique pure séparée du rendu** (`BuildGrid`, `Structure`, `Loop`, `random`) : testable sans navigateur.
 5. **Zéro allocation par tick** dans les chemins chauds (vecteurs et rayons réutilisés),
    et chaque système libère ses ressources GPU dans `dispose()`.
@@ -99,9 +111,11 @@ En dev, le jeu est accessible dans la console via `window.__game`.
 - [x] Phase 3 (base) : mur / sol / rampe sur grille, aperçu, turbo build, destruction
 - [x] Intégrité structurelle : pièces obligatoirement reliées au sol, effondrements
 - [x] Toit en pyramide
-- [x] Édition de pièces (murs, sols, demi-rampes)
-- [ ] Matériaux (bois / pierre / métal) et PV visibles
-- [ ] Armes (hitscan), cibles d'entraînement, bot simple
-- [ ] Vrai modèle animé (glTF + Mixamo), sons, particules
+- [x] Édition de pièces (murs, sols, rampes, toits), portes battantes, garde-corps
+- [x] Matériaux (bois / pierre / métal) et PV visibles
+- [x] Armes, cibles d'entraînement, rival qui construit
+- [x] Manches, zone qui rétrécit, réglages
+- [x] Avatar animé par le code, sons synthétisés, particules
+- [ ] Vrai modèle animé (glTF)
 - [ ] Passer à `@dimforge/rapier3d` (vrai fichier `.wasm`, ~30 % plus léger que la version base64)
 - [ ] (optionnel) Multijoueur local : serveur Colyseus/WebSocket, testable en 2 onglets

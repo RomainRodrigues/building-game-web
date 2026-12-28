@@ -7,11 +7,18 @@ ainsi que les tests associés.
 | Sujet | Code | Tests |
 |---|---|---|
 | Grille, pièces, emplacements, placement | `app/game/build/BuildGrid.ts` | `tests/unit/BuildGrid.spec.ts` |
-| Appuis et effondrements | `app/game/build/Structure.ts` | `tests/unit/Structure.spec.ts` |
-| Rendu, collisions, visée, pose / destruction | `app/game/build/BuildSystem.ts` | navigateur (voir `CLAUDE.md`) |
-| Orchestration (touches, turbo, remontée du joueur) | `app/game/Game.ts` | navigateur |
-| Édition : grilles, sélections valides, formes | `app/game/build/Edit.ts` | `tests/unit/Edit.spec.ts` |
-| Édition : mode édition, sélection, affichage | `app/game/build/EditSystem.ts` | navigateur |
+| Appuis et effondrements | `app/game/build/Joints.ts`, `Structure.ts` | `tests/unit/Structure.spec.ts` |
+| Édition : gestes, plan de dessin | `app/game/build/EditGesture.ts`, `EditSurface.ts` | `tests/unit/EditGesture.spec.ts` |
+| Contact des personnages avec une pièce | `app/game/build/PieceSurface.ts` | `tests/unit/PieceSurface.spec.ts` |
+| Modèle détaillé (planches, briques, marches) | `app/game/build/pieceModel.ts` | `tests/unit/PieceShapes.spec.ts` |
+| Matériaux de rendu, construction progressive | `app/game/build/pieceMaterials.ts` | navigateur |
+| Rendu, collisions, visée, portes, pose / destruction | `app/game/build/BuildSystem.ts` | navigateur (voir `CLAUDE.md`) |
+| Touches, turbo | `app/game/Game.ts` | navigateur |
+| Coût, propriétaire, dégagement des personnages | `app/game/Arena.ts`, `characters/Character.ts` | navigateur |
+| Matériaux et points de vie | `app/game/build/materials.ts` | `tests/unit/materials.spec.ts` |
+| Édition : grilles, sélections, tracés | `app/game/build/Edit.ts` | `tests/unit/Edit.spec.ts` |
+| Forme des pièces (volumes solides) | `app/game/build/PieceShapes.ts` | `tests/unit/PieceShapes.spec.ts` |
+| Édition : mode édition, affichage | `app/game/build/EditSystem.ts` | navigateur |
 | Valeurs réglables | `app/game/config.ts` (section `build`) | |
 
 ## 1. La grille
@@ -32,14 +39,29 @@ Les directions suivent l'orientation horizontale de la caméra :
 
 | Pièce | Touche | Forme | Position |
 |---|---|---|---|
-| Mur | 1 | Plaque verticale 5 × 4 m | Sur un **bord** de case, du bas au haut de l'étage |
-| Sol | 2 | Dalle 5 × 5 m | Sur la **face du bas** de la case, à la hauteur de l'étage |
-| Rampe | 3 | Plan incliné (~39°) | Dans le **volume** de la case, du bas d'un bord au haut du bord opposé |
-| Toit | 4 | Pyramide de 2 m de haut (`build.roofHeight`) | Dans le **volume** de la case, base à la hauteur de l'étage |
+| Mur | Z | Plaque verticale 5 × 4 m | Sur un **bord** de case, du bas au haut de l'étage |
+| Sol | X | Dalle 5 × 5 m | Sur la **face du bas** de la case, à la hauteur de l'étage |
+| Rampe | C | Plan incliné (~39°) | Dans le **volume** de la case, du bas d'un bord au haut du bord opposé |
+| Toit | V | Pyramide creuse de 2 m de haut (`build.roofHeight`) | Dans le **volume** de la case, base à la hauteur de l'étage |
 
-Toutes les pièces ont 0,2 m d'épaisseur (`build.thickness`) et des points de vie
-(`build.hp`, pas encore utilisés en jeu). La molette fait défiler les pièces, et **X**
-range la pièce en main.
+Les touches sont celles d'un clavier QWERTY, modifiables dans les réglages. Toutes les
+pièces ont 0,2 m d'épaisseur (`build.thickness`). La molette fait défiler les pièces, et
+**Q** (A en AZERTY) bascule entre armes et construction.
+
+### 2.1 Matériaux et points de vie
+
+| Matériau | PV d'un mur à la pose | PV d'un mur terminé | Durée de construction |
+|---|---|---|---|
+| Bois | 90 | 150 | 4 s |
+| Pierre | 100 | 300 | 11 s |
+| Métal | 110 | 500 | 20 s |
+
+- Une pièce coûte 10 unités (`build.cost`) ; on en porte 500 au plus par matériau. Si le
+  matériau choisi manque, le suivant est utilisé.
+- Les PV montent régulièrement pendant la construction, même si la pièce est touchée.
+- Sols, rampes et toits ont 7 % de PV en moins que les murs.
+- Sous la moitié des PV attendus, la pièce paraît fissurée.
+- **Clic droit** en construction change de matériau.
 
 ## 3. Les emplacements (une pièce par emplacement)
 
@@ -61,94 +83,104 @@ Conséquences :
 - Le toit d'un étage et la rampe de l'étage du dessous ne se chevauchent pas : ils
   occupent deux emplacements différents.
 
-## 4. Placement : là où vise le réticule
+## 4. Placement : la case du joueur et son regard (`computePlacement`)
 
-Le placement suit la convention du genre : **la pièce se pose là où l'on vise**. Il n'y a
-pas de cas particulier par situation (rampe, saut, mur collé…). Tous ces comportements
-découlent du point visé.
+Tout part de la **case du joueur** et du **côté qu'il regarde** (quart de tour le plus
+proche). Le réticule ne choisit pas une case lointaine : on construit chez soi ou juste devant.
 
-### 4.1 Le point visé (`BuildSystem.aimTarget`)
+### 4.1 Entrées (`BuildAim`)
 
-Un rayon part de la caméra dans l'axe du réticule. Il s'arrête :
+- Pieds du joueur, regard horizontal (`yaw`) et vertical (`pitch`).
+- `clearance` : distance libre dans le sens du regard, mesurée depuis la **tête** du joueur.
+  Depuis la caméra, décalée à l'épaule, on verrait à côté d'un mur placé devant lui.
 
-- sur la première surface touchée (sol, pièce, décor), en reculant de 5 cm vers la caméra
-  pour rester **du côté du joueur** (`AIM_SURFACE_OFFSET`) ;
-- sinon, à 4,5 m au-delà de la tête du joueur (`build.aimReach`).
-
-Il ignore le joueur lui-même. Il est recalculé à chaque tick, avec la caméra de la
-dernière frame.
-
-### 4.2 Case et étage (`computePlacement`)
-
-1. **Case** : celle qui contient le point visé, ramenée si besoin dans la case du joueur ou
-   une de ses 8 voisines (`TILE_REACH = 1`).
-2. **Étage** : déduit de la hauteur du point visé, puis borné à un étage près autour de
-   celui du joueur (`LEVEL_REACH = 1`), et jamais sous le sol.
-   - Mur : l'étage qui **contient** le point visé (`floor(y / 4)`).
-   - Sol, toit et rampe (pièces posées sur une limite d'étage) : on ne passe à l'étage
-     supérieur qu'au-delà des 3/4 de l'étage (`UPPER_LEVEL_FRACTION`). Au sol, regarder
-     à peine vers le haut ne suffit pas ; sur une rampe, on est déjà haut, donc ils
-     basculent vite au-dessus de la tête.
-3. **Étage du joueur** : celui de ses pieds, avec 0,3 m de tolérance (`levelOf`). Un
-   joueur debout sur un sol compte bien à l'étage de ce sol.
-
-### 4.3 Règle propre à chaque pièce
+### 4.2 Case
 
 | Pièce | Règle |
 |---|---|
-| Sol | Sur la case visée, au sol compris. |
-| Toit | Sur la case visée, au sol compris (pour occuper une case) ou en hauteur (au-dessus d'une boîte, par-dessus un mur). Si la case visée contient déjà une rampe à cet étage, le toit se pose **au-dessus de la rampe** (il repose sur son bord haut). |
-| Rampe | Sur la case visée, **montant dans le sens du regard**. Si une rampe montant dans le même sens occupe déjà la case, la nouvelle la **prolonge** : case suivante, un étage plus haut. |
-| Mur | Perpendiculaire au regard, sur la ligne de grille la plus proche du point visé, **jamais derrière le joueur**. À distance égale, la ligne la plus proche du joueur l'emporte. |
+| Mur | Sur le **bord avant de sa case**, où qu'on s'y tienne : tourner sur soi-même construit une boîte. |
+| Sol, rampe, toit | Dans la case **de devant** si le bord avant est à moins de 4 m (`build.aimReach`), dans la case **en diagonale** si on regarde vers un coin, sinon dans **sa** case. |
+| Sol | Si sa case en a déjà un, il avance d'une case, sauf derrière un mur. |
+| Rampe | Monte dans le sens du regard, plus un quart de tour par appui sur **R**. Posée depuis une rampe de même sens, elle la **prolonge**. En haut d'une rampe, après avoir tourné, elle reste dans sa case si le bord avant est à plus d'une demi-case (`TURN_REACH`). |
+| Toit | Si le volume contient une rampe, il se pose au-dessus d'elle. |
+
+On peut donc construire dans les **8 cases** autour de la sienne, et dans la sienne.
+
+**Diagonale.** Depuis le milieu d'une case, elle commence à 27° de l'axe (`build.diagonalAngle`).
+Ce seuil va de 15° contre le bord du côté visé à 39° contre le bord opposé
+(`build.diagonalLean`) : un léger écart ne fait jamais quitter l'axe, et regarder à 45° vise
+toujours le coin.
+
+- Un **mur** sur le chemin arrête la visée : on construit alors devant, ou chez soi.
+- **Murs** : le mur juste devant passe toujours en premier. S'il est déjà posé, regarder en
+  diagonale propose le suivant sur la même ligne, pour élargir sa protection ; et dans une suite
+  de rampes, regarder tout droit propose celui du bout de la rampe suivante. Ces murs-là
+  demandent un clic (`Placement.singleClick`) : le clic maintenu ne pose que le mur de devant.
+
+### 4.3 Étage
+
+- **Mur** : l'étage que le regard atteint à hauteur du mur.
+- **Sol, rampe, toit** : la limite d'étage la plus proche des pieds. Sur la moitié haute d'une
+  rampe, ou en sautant dessus, on construit donc déjà à l'étage suivant. On monte d'un étage en
+  levant les yeux de plus de 34° (`build.upPitch`), ou 10° pour un toit (`build.roofUpPitch`).
+  On descend d'un étage en regardant dans le vide, à plus de 46° vers le bas (`build.downPitch`).
+- Toujours à un étage près de celui du joueur, jamais sous le terrain.
 
 ### 4.4 Comportements qui en découlent
 
 | Situation | Résultat |
 |---|---|
-| Au sol, regard normal | Mur sur le bord avant de sa case ; sol / rampe / toit sur la case devant, au sol |
-| Viser le sol à ses pieds | Sol / toit dans sa propre case |
-| Regarder franchement vers le haut | La pièce passe à l'étage du dessus |
-| Collé face à un mur, poser une rampe | Le rayon touche le mur : la rampe se pose dans **sa** case, montant vers le mur |
-| Viser au-dessus d'un mur | Toit / sol dans la case **derrière** le mur, à l'étage du dessus |
-| Sur une rampe, viser devant | Mur au **bout** de la rampe, au même étage (la rampe s'appuie contre lui) |
-| Sur une rampe, viser haut (ou sauter) | Mur au-dessus de la rampe |
-| Sur une rampe, sol ou toit | Au-dessus de la tête (l'étage du dessus), dès qu'on est un peu monté |
-| Avancer en maintenant le clic, rampe en main ("ramp rush") | Chaque rampe prolonge la précédente : environ 4 m de montée par seconde |
-| Dans une boîte de 4 murs, regarder vers le haut | Toit sur la boîte (en regardant presque à la verticale, sinon le rayon passe par-dessus le mur avant) |
+| Mur maintenu en tournant sur soi-même | Quatre murs autour de sa case |
+| Dans une boîte, lever un peu les yeux, toit | Toit sur la boîte |
+| Avancer en maintenant le clic, rampe en main | Chaque rampe prolonge la précédente |
+| Dans une suite de rampes, mur | Il se pose juste devant soi ; un second clic protège le bout de la rampe suivante |
+| En haut d'une rampe : sauter, tourner d'un quart, mur, sol, rampe (« 90 ») | On monte d'un étage par tour, dans une seule case |
 
 ## 5. Validité d'une pose
 
-L'aperçu est **bleu** si la pièce peut être posée, **rouge** sinon. Une pose est refusée si :
+L'aperçu est **bleu** si la pièce peut être posée, **rouge** sinon, et absent si
+l'emplacement est déjà construit. Une pose est refusée si :
 
 1. son emplacement est déjà occupé (section 3) ;
 2. elle sort du terrain (`world.halfSize`) ou passe sous le sol ;
-3. c'est un mur qui traverserait le joueur ;
-4. elle n'est **pas soutenue** (section 6).
+3. elle n'est **pas soutenue** (section 6) ;
+4. le personnage n'a plus aucun matériau.
+
+Si l'emplacement voulu n'a pas d'appui, l'aperçu se rabat plus près (`Placement.fallbacks`) :
+pour un sol, une rampe ou un toit, sur la case que le regard traverse, puis sur celle du joueur ;
+pour un mur, à l'étage du dessous. Dans le vide, viser en diagonale en maintenant le clic pose
+donc la case de devant, puis celle du coin.
 
 Clic gauche : pose la pièce. Clic maintenu : pose en rafale toutes les 0,08 s
-(`build.turboDelay`).
+(`build.turboDelay`). Un clic maintenu pendant une édition ne pose rien avant d'être relâché.
 
-## 6. Appuis et effondrements (`Structure.ts`)
+## 6. Appuis et effondrements (`Joints.ts`, `Structure.ts`)
 
 ### 6.1 Règles
 
 - Une pièce posée à l'**étage 0** repose sur le terrain : elle est **ancrée**.
 - Une pièce ne peut être posée que si elle est ancrée **ou** connectée à une pièce
   existante. Toutes les pièces existantes étant reliées au sol, c'est vrai de proche en
-  proche.
-- Quand une pièce est détruite, **tout ce qui n'est plus relié au sol s'effondre**
-  (disparaît), quel que soit le nombre de pièces concernées.
+  proche. Un seul contact suffit, quel que soit le propriétaire de la pièce.
+- Quand une pièce est détruite **ou éditée**, **tout ce qui n'est plus relié au sol
+  s'effondre**, quel que soit le nombre de pièces concernées.
 
-### 6.2 Connexions : les jointures
+### 6.2 L'effondrement
 
-Deux pièces sont connectées si elles partagent une **jointure** de la grille. Un simple
-contact par un coin ne suffit jamais.
+- Il avance **par vagues** : d'abord ce qui touchait la pièce, puis de voisin en voisin, à
+  0,09 s d'écart (`build.collapseStep`), et en 1,2 s au plus (`build.collapseMaxDuration`).
+- Une pièce **condamnée** (`doomed`) reste solide jusqu'à sa vague : on peut encore sauter
+  dessus. Mais elle ne porte plus rien, ne s'édite plus, et rien ne peut la sauver.
+
+### 6.3 Connexions : les jointures
+
+Deux pièces sont connectées si elles partagent une **jointure** de la grille.
 
 | Jointure | Description | Occupée par |
 |---|---|---|
 | Arête horizontale | Un bord de case, à la hauteur d'un étage | sol (ses 4 bords), toit (les 4 bords de sa base), mur (bord bas et bord haut), rampe (bord bas et bord haut) |
 | Poteau | Un coin de case, sur un étage | mur (ses 2 extrémités) |
-| Diagonale | Le côté d'une rampe, sur la face verticale d'une frontière, pour un sens de montée | rampe (ses 2 côtés), mur (les 2 sens possibles sur sa face) |
+| Diagonale | Le côté d'une rampe, sur la face verticale d'une frontière, pour un sens de montée | rampe (ses 2 côtés), mur (les 2 sens possibles sur sa face), toit édité en pente |
 
 Ce que cela donne :
 
@@ -161,76 +193,191 @@ Ce que cela donne :
 | Rampe contre un mur (sur son côté) | Oui |
 | Deux rampes côte à côte montant dans le **même** sens | Oui (côté diagonal commun) |
 | Deux rampes côte à côte de sens **différents** | **Non** (contact par un coin seulement) |
+| Deux sols en diagonale | **Non** (contact par un coin seulement) |
 | Deux sols d'étages différents, ou éloignés | Non |
+
+### 6.4 Pièces éditées
+
+Les jointures suivent la **forme éditée**. Une pièce garde celles qu'elle touche encore, même par
+un point :
+
+| Édition | Effet |
+|---|---|
+| Fenêtre, porte, arche, triangle | Le mur porte toujours l'étage du dessus |
+| Mur à mi-hauteur, mur bas | Il ne porte **plus** l'étage du dessus |
+| Mur étroit ou petit mur | Il lâche le mur voisin du côté coupé |
+| Sol coupé en deux | Il lâche le sol voisin du côté vide |
+| Rampe tournée, L ou U | Elle tient par son nouveau bas et son nouveau haut |
+| Demi-escalier | Il ne s'appuie que sur le mur qu'il longe |
+| Toit relevé | Un bord relevé touche l'étage du dessus, un bord en pente se comporte comme le côté d'une rampe |
+
+Refermer la pièce rend ses appuis, mais ne ramène pas ce qui est tombé.
 
 ## 7. Le joueur et les pièces
 
 - **Remontée** (`liftHeightAfterPlacing`) : si une pièce posée **traverse le corps** du
   joueur, c'est-à-dire si sa surface est entre ses pieds et le haut de sa tête, le joueur
   est remonté dessus, avec 5 cm de jeu (`LIFT_CLEARANCE`). Une pièce entièrement
-  au-dessus de sa tête le laisse libre dessous : **jamais de téléportation**.
-- **Collisions** : murs, sols et rampes sont des boîtes ; le toit est l'enveloppe convexe
-  de sa pyramide. On peut marcher sur les rampes et les toits.
-- **Destruction** : clic droit sur une pièce visée, jusqu'à 12 m du joueur
-  (`build.editRange`). Les pièces qui ne tiennent plus s'effondrent (section 6).
+  au-dessus de sa tête le laisse libre dessous : **jamais de téléportation**. Exception : s'il
+  reste moins de 0,5 m entre sa tête et une pente (`SLOPE_HEADROOM`), il passe dessus, car il
+  ne pourrait plus bouger dessous.
+- **Écartement** (`pushOut`) : un mur, une porte ou un garde-corps apparu à travers un
+  personnage l'écarte du côté où se trouve son centre. Remontée et écartement valent pour tous les personnages, et aussi
+  quand une édition referme un trou (`Arena.makeRoomFor`).
+- **Collisions** : elles viennent des mêmes volumes que l'affichage (`PieceShapes.ts`).
+  On peut marcher sur les rampes et les toits, et se tenir sous un toit.
+- **Destruction** : armes et pioche font baisser les PV (voir `docs/combat.md`). En
+  construction libre, **T** supprime la pièce visée jusqu'à 12 m (`build.editRange`).
 
-## 8. Édition des pièces (`Edit.ts`, `EditSystem.ts`)
+## 8. Édition des pièces (`Edit.ts`, `EditGesture.ts`, `EditSurface.ts`, `EditSystem.ts`)
 
-L'édition suit la convention du genre : **on retire des tuiles d'une pièce** pour y ouvrir
-une porte, une fenêtre, un passage… Les tuiles retirées n'ont plus ni rendu ni collision :
-on passe à travers.
+On n'édite que **ses propres pièces**. Une pièce éditée est décrite par un code entier
+(`EditCode`), sérialisable : un masque de tuiles, ou le trajet d'un escalier.
 
-### 8.1 Les grilles d'édition
+### 8.1 Les grilles
 
-Chaque pièce éditable est découpée en tuiles. Une tuile est repérée par son indice
-`ligne × colonnes + colonne`, la ligne 0 étant en bas (mur) ou côté -Z local (sol, rampe).
+Pour un mur, la ligne 0 est en bas. Pour les autres pièces, la grille est **à plat** au bas de
+la case (`FLAT_LIFT`) : les colonnes suivent +X et les lignes +Z, quelle que soit leur
+orientation.
 
-| Pièce | Grille | Taille d'une tuile |
+| Pièce | Grille | Effet du dessin |
 |---|---|---|
-| Mur | 3 × 3 | 1,67 m × 1,33 m |
-| Sol | 2 × 2 | 2,5 m × 2,5 m |
-| Rampe | 2 × 2 (2 colonnes en largeur, 2 lignes le long de la pente) | 2,5 m × moitié de la pente |
-| Toit | non éditable pour l'instant | |
+| Mur | 3 × 3 | Les tuiles sélectionnées sont **retirées**. |
+| Sol | 2 × 2 | Les tuiles sélectionnées sont **retirées**. |
+| Toit | 2 × 2 | Les coins sélectionnés sont **relevés** d'un étage, les autres sont en bas. |
+| Rampe | Anneau de 8 tuiles : 4 coins, 4 milieux de côté | Le **trajet**, du bas vers le haut, donne la forme de l'escalier. |
 
 ### 8.2 Contrôles
 
 | Action | Touche | Effet |
 |---|---|---|
-| Entrer en édition | **G** en visant une pièce à 6 m au plus de la tête (`build.editReach`) | La grille de la pièce s'affiche. Les tuiles déjà retirées apparaissent sélectionnées. |
-| Sélectionner | **Clic gauche**, maintenu pour glisser | La première tuile cliquée bascule (sélectionnée / désélectionnée), et toutes les tuiles survolées pendant le glisser prennent le même état. |
-| Valider | **G** | Les tuiles sélectionnées sont retirées, les autres restaurées. Une sélection invalide est abandonnée : la pièce reste inchangée. |
-| Réinitialiser | **Clic droit** | La pièce retrouve sa forme complète et l'édition se termine. |
-| Annuler | **Échap**, ou s'éloigner au-delà de la portée, ou pièce détruite | L'édition se termine sans rien changer. |
+| Entrer en édition | **G** en visant sa pièce à 7 m au plus (`build.editReach`), même à travers un trou déjà édité | La pièce devient un plan bleu avec sa grille. |
+| Dessiner | **Clic gauche**, tuile par tuile ou en glissant | La première tuile du geste bascule, les suivantes prennent le même état. Le geste peut commencer hors de la pièce. |
+| Tourner un escalier | **R** | Un quart de tour. |
+| Valider | **G** | La pièce prend sa nouvelle forme. Une forme interdite est ignorée. |
+| Réinitialiser | **Clic droit** | La pièce redevient entière (à valider). |
+| Annuler | **Échap**, choisir une arme ou une pièce, ou s'éloigner | Rien ne change. |
 
-Pendant l'édition, la construction et la destruction sont suspendues. Le joueur peut
-toujours se déplacer et viser.
+Couleur des tuiles :
 
-### 8.3 Sélections valides
+| Tuile | Aspect |
+|---|---|
+| Gardée | Bleue, bord blanc |
+| Retirée | Grise, avec une croix |
+| Forme interdite | Rouge |
+| Escalier : sur le trajet | Bleue, avec un chevron blanc dans le sens de la montée |
 
-Une sélection invalide s'affiche en **rouge** et ne peut pas être validée.
+Le plan bleu montre **en direct** la forme obtenue. Les touches utiles s'affichent près du viseur.
 
-| Pièce | Règle | Exemples |
+Avec le réglage `confirmEditOnRelease` (désactivé par défaut), relâcher le clic ou réinitialiser
+valide aussitôt. Entre deux ticks, le geste est balayé (`SWEEP_STEPS`) : un mouvement
+rapide ne saute aucune tuile, et il est pris en compte avant la validation.
+
+### 8.3 Formes d'un mur
+
+**Seules 14 formes sont permises** : le mur entier et les 13 formes ci-dessous
+(`wallCatalogue`), avec leurs versions décalées ou en miroir, soit 27 sélections. Tout le reste est refusé. Tuiles numérotées `6 7 8`
+en haut, `3 4 5` au milieu, `0 1 2` en bas :
+
+| Forme | Tuiles retirées | Variantes |
 |---|---|---|
-| Mur | Au moins une tuile doit rester. | Fenêtre : tuile du milieu. Porte : tuile du milieu + celle du dessous. Arche : les 3 tuiles du bas + celle du milieu. Demi-mur : les 6 tuiles du haut. |
-| Sol | Au moins une tuile doit rester. | Ouverture d'un quart (1 tuile), d'une moitié (2 tuiles côte à côte), en diagonale (2 tuiles opposées). |
-| Rampe | Seule une **colonne entière** peut être retirée, ce qui donne une demi-rampe. | Demi-rampe gauche ou droite. |
+| Fenêtre | `4` | `3`, `5` |
+| Double fenêtre | `3 5` | |
+| Porte | `1 4` | `0 3`, `2 5` |
+| Porte et fenêtre | `2 5 3` | `0 3 5` |
+| Mur à mi-hauteur | `6 7 8` | |
+| Mur à mi-hauteur avec porte | `1 4 6 7 8` | `0 3 6 7 8`, `2 5 6 7 8` |
+| Mur bas (27 % de la hauteur) | `3 4 5 6 7 8` | |
+| Petit mur bas | `2 3 4 5 6 7 8` | `0 3 4 5 6 7 8` |
+| Petit mur de côté | `1 2 4 5 6 7 8` | `0 1 3 4 6 7 8` |
+| Mur étroit (24 % de la largeur) | `1 2 4 5 7 8` | `0 1 3 4 6 7` |
+| Triangle | `5 7 8` (un coin et ses deux voisines) | les 3 autres coins |
+| Arche | `0 1 2 4` | |
+| Demi-arche | `1 2 4 5` | `0 1 3 4` |
 
-### 8.4 Ce que l'édition ne change pas
+Pour ajouter une forme : un `yield` dans `wallCatalogue`, avec son image dans un miroir, et ses volumes dans `PieceShapes.ts`.
 
-- **L'emplacement** : une pièce éditée occupe toujours son emplacement. On ne peut pas
-  construire dans le trou d'un mur édité.
-- **Les appuis** : une pièce éditée garde les mêmes jointures que la pièce complète
-  (section 6). Une simplification à revoir si besoin.
-- **La destruction** : une pièce éditée se détruit comme les autres.
+### 8.4 Formes d'un escalier
 
-## 9. Limites connues et évolutions prévues
+| Geste | Forme |
+|---|---|
+| D'un milieu de côté à **un autre milieu de côté** | Escalier entier, qui monte du côté de départ vers celui d'en face |
+| D'un coin au coin voisin (3 tuiles) | Demi-escalier |
+| Jusqu'au coin suivant (5 tuiles) | **L** : palier plat dans le virage |
+| Jusqu'au dernier coin (7 tuiles) | **U** : deux paliers |
 
-- Pas de matériaux (bois / pierre / métal).
-- Édition : pas de formes en triangle (demi-arche), pas d'édition des toits, pas de
-  rotation d'une rampe par glisser, pas de validation au relâchement de la touche.
-- On peut éditer toutes les pièces (pas encore de notion de propriétaire : en multijoueur,
-  seules ses propres pièces et celles de ses alliés seraient éditables).
-- Les points de vie existent mais rien ne les fait baisser (pas encore d'armes).
-- Les effondrements sont instantanés, sans animation.
-- Les rampes sont limitées aux 4 directions, et les murs ne peuvent pas être posés en
-  diagonale.
+Pour un escalier entier, **seul le départ compte** : viser le milieu voisin en diagonale suffit,
+ce qui est plus court que de traverser la case. Revenir en arrière pendant le geste raccourcit
+le trajet, et une tuile sautée par un geste rapide est ajoutée.
+
+Un escalier étroit a un **garde-corps** du côté du vide, et autour de ses paliers.
+
+### 8.5 Formes d'un sol et d'un toit
+
+| Sol : quarts retirés | Forme |
+|---|---|
+| 1 | Coin ouvert |
+| 2 voisins | Moitié |
+| 2 opposés | Passerelle en diagonale |
+| 3 | Quart de cercle |
+
+Chaque bord coupé porte un **muret** de 1 m (`build.railHeight`) : il arrête la marche, mais
+on peut le sauter. Avec le sol entier, cela fait 5 formes.
+
+| Toit : coins relevés | Forme |
+|---|---|
+| 0 | Pyramide |
+| 1 | Coin relevé |
+| 2 voisins | Pente |
+| 2 opposés | Arête en diagonale |
+| 3 | Un seul coin en bas |
+
+Un coin relevé monte d'**un étage entier**. La surface se plie toujours le long de la diagonale
+la plus haute. Au moins une tuile de sol, et un coin de toit en bas, doivent rester.
+
+### 8.6 Les portes
+
+- Toute porte a un **battant**, fermé à la pose. **E** l'ouvre ou la ferme, à 3,5 m au plus
+  (`build.doorReach`) : celle du réticule, sinon celle qui est droit devant le personnage.
+- N'importe qui peut ouvrir une porte, même celle d'un adversaire.
+- Elle s'ouvre **à l'opposé** de celui qui l'actionne (`toggleDoor`).
+- Fermée, elle arrête les personnages et les tirs. Ouverte, elle ne gêne plus les
+  personnages (`PASSABLE_GROUPS`), mais arrête encore les tirs.
+- Se refermer sur un personnage l'écarte, comme un mur.
+
+### 8.7 Ce que l'édition change ou non
+
+- **Les personnages** sont dégagés selon la forme **éditée** (`PieceSurface.ts`) : on passe
+  sous un escalier qu'on retourne, et un garde-corps apparu à travers un personnage l'écarte.
+- **Le placement** suit le nouveau sens d'une rampe éditée.
+- **L'emplacement** ne change pas : on ne peut pas construire dans le trou d'un mur édité.
+- **Les appuis** suivent la nouvelle forme : ce qu'elle ne touche plus peut s'effondrer
+  (section 6.4).
+- **Les points de vie** ne changent pas.
+
+## 9. Apparence des pièces (`pieceModel.ts`, `pieceMaterials.ts`)
+
+`PieceShapes.ts` décrit les volumes solides d'une pièce. Trois choses en découlent :
+les **collisions**, le **plan bleu**, et le **modèle détaillé**, fait d'éléments découpés par
+la forme de la pièce :
+
+| Matériau | Éléments |
+|---|---|
+| Bois | Planches un peu tordues, avec des jours, tenues par des traverses |
+| Pierre | Briques en relief, bords en escalier, quelques briques manquantes |
+| Métal | Tôles rivetées et rapiécées, bordées d'une cornière |
+
+Un escalier a de vraies marches sur des limons, avec des renforts en croix dessous. Ses
+collisions suivent la pente : on le monte sans à-coups.
+
+**Construction** : chaque élément porte un rang (`order`, du bas vers le haut). Tant que la pièce
+se construit, les éléments dont le rang est dépassé sont pleins et tombent en place, les autres
+restent en plan bleu. Tout se passe dans le matériau : la géométrie ne change pas.
+
+Les teintes et la pose de chaque matériau sont dans `MATERIAL_LOOKS`. Les géométries sont
+partagées entre pièces de même forme et de même matériau.
+
+## 10. Limites connues et évolutions prévues
+
+- Les murs ne peuvent pas être posés en diagonale.
+- Un petit jour entre deux planches se voit, mais les tirs ne le traversent pas.

@@ -1,102 +1,26 @@
 /**
  * Intégrité structurelle des constructions : logique PURE (ni Three.js ni Rapier).
  *
- * Chaque pièce occupe des "jointures" de la grille, et deux pièces sont connectées
- * si elles en partagent une. Un simple contact par un coin ne suffit jamais.
- *  - arêtes horizontales (bord d'une case, à la hauteur d'un étage) : sols, toits, murs,
- *    bords bas et haut des rampes ;
- *  - poteaux verticaux (coin d'une case, sur un étage) : murs entre eux ;
- *  - diagonales (côté d'une rampe, sur la face verticale d'une frontière) : partagées par
- *    deux rampes parallèles montant dans le même sens, et par le mur posé sur cette face.
- *
- * Règles :
+ * Deux pièces sont connectées si elles partagent une jointure (voir `Joints.ts`). Règles :
  *  - une pièce posée à l'étage 0 repose sur le terrain : elle est ancrée ;
  *  - une pièce ne peut être posée que si elle est ancrée OU touche une pièce existante
  *    (toutes les pièces existantes étant elles-mêmes reliées au sol) ;
- *  - quand une pièce disparaît, tout ce qui n'est plus relié au sol s'effondre.
+ *  - quand une pièce disparaît ou change de forme, tout ce qui n'est plus relié au sol
+ *    s'effondre, par vagues : d'abord ce qui la touchait, puis de voisin en voisin.
  */
-import { CONFIG } from '../config'
-import type { Dir, PieceSpec } from './BuildGrid'
-
-const T = CONFIG.build.tile
-
-/** Arête parallèle à X, sur la frontière z = bz, au-dessus de la case cx, à l'étage `level`. */
-const edgeAlongX = (cx: number, level: number, bz: number) => `ex:${cx}:${level}:${bz}`
-/** Arête parallèle à Z, sur la frontière x = bx, au-dessus de la case cz, à l'étage `level`. */
-const edgeAlongZ = (bx: number, level: number, cz: number) => `ez:${bx}:${level}:${cz}`
-/** Poteau vertical au coin (bx, bz), entre les étages `level` et `level + 1`. */
-const post = (bx: number, bz: number, level: number) => `p:${bx}:${bz}:${level}`
-/** Diagonale sur la face x = bx (case cz, étage `level`), montant vers `dir` (0 ou 2). */
-const diagonalOnX = (bx: number, level: number, cz: number, dir: Dir) => `dx:${bx}:${level}:${cz}:${dir}`
-/** Diagonale sur la face z = bz (case cx, étage `level`), montant vers `dir` (1 ou 3). */
-const diagonalOnZ = (bz: number, level: number, cx: number, dir: Dir) => `dz:${bz}:${level}:${cx}:${dir}`
-
-/** Indice de case contenant un centre de pièce (centre = case * T + T/2). */
-const cellIndex = (center: number) => Math.floor(center / T)
-/** Indice de frontière pour une coordonnée posée exactement sur une ligne de la grille. */
-const boundaryIndex = (coordinate: number) => Math.round(coordinate / T)
-
-/** Jointures occupées par une pièce. */
-export function jointsOf(spec: PieceSpec): string[] {
-  const level = spec.level
-  switch (spec.type) {
-    case 'floor':
-    case 'roof': {
-      // Le pourtour de la base : un toit se pose sur des murs comme un sol.
-      const cx = cellIndex(spec.x)
-      const cz = cellIndex(spec.z)
-      return [
-        edgeAlongX(cx, level, cz),
-        edgeAlongX(cx, level, cz + 1),
-        edgeAlongZ(cx, level, cz),
-        edgeAlongZ(cx + 1, level, cz),
-      ]
-    }
-    case 'wall': {
-      // Mur sur une frontière X (directions ouest/est) ou Z (nord/sud).
-      if (spec.dir === 1 || spec.dir === 3) {
-        const bx = boundaryIndex(spec.x)
-        const cz = cellIndex(spec.z)
-        return [
-          edgeAlongZ(bx, level, cz),
-          edgeAlongZ(bx, level + 1, cz),
-          post(bx, cz, level),
-          post(bx, cz + 1, level),
-          // Le mur porte le côté d'une rampe posée contre lui, quel que soit son sens.
-          diagonalOnX(bx, level, cz, 0),
-          diagonalOnX(bx, level, cz, 2),
-        ]
-      }
-      const bz = boundaryIndex(spec.z)
-      const cx = cellIndex(spec.x)
-      return [
-        edgeAlongX(cx, level, bz),
-        edgeAlongX(cx, level + 1, bz),
-        post(cx, bz, level),
-        post(cx + 1, bz, level),
-        diagonalOnZ(bz, level, cx, 1),
-        diagonalOnZ(bz, level, cx, 3),
-      ]
-    }
-    case 'ramp': {
-      const cx = cellIndex(spec.x)
-      const cz = cellIndex(spec.z)
-      const dir = spec.dir
-      // Bord bas à l'étage `level`, bord haut à `level + 1` (côté vers lequel la rampe
-      // monte), plus ses deux côtés diagonaux.
-      switch (dir) {
-        case 0: return [edgeAlongX(cx, level, cz + 1), edgeAlongX(cx, level + 1, cz), diagonalOnX(cx, level, cz, dir), diagonalOnX(cx + 1, level, cz, dir)]
-        case 2: return [edgeAlongX(cx, level, cz), edgeAlongX(cx, level + 1, cz + 1), diagonalOnX(cx, level, cz, dir), diagonalOnX(cx + 1, level, cz, dir)]
-        case 1: return [edgeAlongZ(cx + 1, level, cz), edgeAlongZ(cx, level + 1, cz), diagonalOnZ(cz, level, cx, dir), diagonalOnZ(cz + 1, level, cx, dir)]
-        case 3: return [edgeAlongZ(cx, level, cz), edgeAlongZ(cx + 1, level + 1, cz), diagonalOnZ(cz, level, cx, dir), diagonalOnZ(cz + 1, level, cx, dir)]
-      }
-    }
-  }
-}
+import type { PieceSpec } from './BuildGrid'
+import { NO_EDIT, type EditCode } from './Edit'
+import { jointsOf } from './Joints'
 
 /** Une pièce posée à l'étage 0 repose sur le terrain (plat, en y = 0). */
 export function isAnchored(spec: PieceSpec) {
   return spec.level === 0
+}
+
+/** Pièce qui ne tient plus, et la vague à laquelle elle tombe (0 = tout de suite). */
+export interface Collapse {
+  readonly key: string
+  readonly wave: number
 }
 
 interface Node {
@@ -122,54 +46,71 @@ export class StructureGraph {
 
   /** Vrai si la pièce tiendrait : ancrée au sol, ou touchant une pièce existante. */
   isSupported(spec: PieceSpec) {
-    return isAnchored(spec) || jointsOf(spec).some((joint) => (this.occupants.get(joint)?.size ?? 0) > 0)
+    return isAnchored(spec) || jointsOf(spec).some((joint) => this.occupants.has(joint))
   }
 
   /** Ajoute une pièce. L'appelant doit avoir vérifié `isSupported` (invariant du graphe). */
-  add(spec: PieceSpec) {
-    if (this.nodes.has(spec.key)) return
-    const joints = jointsOf(spec)
-    this.nodes.set(spec.key, { spec, joints })
-    for (const joint of joints) {
-      let set = this.occupants.get(joint)
-      if (!set) {
-        set = new Set()
-        this.occupants.set(joint, set)
-      }
-      set.add(spec.key)
-    }
+  add(spec: PieceSpec, edit: EditCode = NO_EDIT) {
+    if (!this.nodes.has(spec.key)) this.attach({ spec, joints: jointsOf(spec, edit) })
   }
 
   /**
-   * Retire une pièce et renvoie les clés des pièces qui s'effondrent
-   * (celles qui ne sont plus reliées au terrain), déjà retirées du graphe.
+   * Retire une pièce, ainsi que celles qui ne sont plus reliées au terrain. Renvoie ces
+   * dernières, dans l'ordre de leur chute.
    */
-  remove(key: string): string[] {
+  remove(key: string): Collapse[] {
     const node = this.nodes.get(key)
     if (!node) return []
     const neighbors = this.neighborsOf(node)
-    this.detach(key, node)
+    this.detach(node)
+    return this.dropUnsupported([], neighbors)
+  }
 
-    // Seuls les voisins de la pièce retirée peuvent avoir perdu leur appui :
-    // on explore la composante de chacun et on la supprime si elle ne touche pas le sol.
-    const collapsed: string[] = []
-    const settled = new Set<string>()
-    for (const start of neighbors) {
-      if (settled.has(start) || !this.nodes.has(start)) continue
-      const component = this.componentOf(start)
-      component.keys.forEach((k) => settled.add(k))
-      if (component.anchored) continue
-      for (const k of component.keys) {
-        this.detach(k, this.nodes.get(k)!)
-        collapsed.push(k)
-      }
-    }
-    return collapsed
+  /**
+   * Une pièce a changé de forme : ses jointures aussi. Renvoie ce qui s'effondre, y compris
+   * elle-même si elle ne touche plus rien.
+   */
+  reshape(key: string, edit: EditCode): Collapse[] {
+    const node = this.nodes.get(key)
+    if (!node) return []
+    const neighbors = this.neighborsOf(node)
+    this.detach(node)
+    this.attach({ spec: node.spec, joints: jointsOf(node.spec, edit) })
+    return this.dropUnsupported([key], neighbors)
   }
 
   clear() {
     this.nodes.clear()
     this.occupants.clear()
+  }
+
+  /** Seules ces pièces peuvent avoir perdu leur appui, et avec elles tout ce qu'elles portent. */
+  private dropUnsupported(changed: readonly string[], neighbors: Iterable<string>): Collapse[] {
+    const starts = [...changed, ...neighbors]
+    const settled = new Set<string>()
+    const falling = new Set<string>()
+    for (const start of starts) {
+      if (settled.has(start)) continue
+      const component = this.componentOf(start)
+      for (const key of component.keys) {
+        settled.add(key)
+        if (!component.anchored) falling.add(key)
+      }
+    }
+    if (falling.size === 0) return []
+
+    const waves = new Map<string, number>()
+    for (const key of starts) {
+      if (falling.has(key) && !waves.has(key)) waves.set(key, changed.includes(key) ? 0 : 1)
+    }
+    // Une `Map` se parcourt dans l'ordre d'ajout, y compris ce qu'on y ajoute en route.
+    for (const [key, wave] of waves) {
+      for (const next of this.neighborsOf(this.nodes.get(key)!)) {
+        if (!waves.has(next)) waves.set(next, wave + 1)
+      }
+    }
+    for (const key of waves.keys()) this.detach(this.nodes.get(key)!)
+    return Array.from(waves, ([key, wave]) => ({ key, wave }))
   }
 
   private neighborsOf(node: Node) {
@@ -182,29 +123,33 @@ export class StructureGraph {
     return result
   }
 
-  /** Parcours en largeur de la composante connexe contenant `start`. */
+  /** Toutes les pièces reliées à `start`, et si l'une d'elles touche le terrain. */
   private componentOf(start: string) {
     const keys = new Set<string>([start])
-    const queue = [start]
     let anchored = false
-    while (queue.length > 0) {
-      const node = this.nodes.get(queue.pop()!)!
-      if (isAnchored(node.spec)) anchored = true
-      for (const next of this.neighborsOf(node)) {
-        if (keys.has(next)) continue
-        keys.add(next)
-        queue.push(next)
-      }
+    for (const key of keys) {
+      const node = this.nodes.get(key)!
+      anchored ||= isAnchored(node.spec)
+      for (const next of this.neighborsOf(node)) keys.add(next)
     }
     return { keys, anchored }
   }
 
-  private detach(key: string, node: Node) {
-    this.nodes.delete(key)
+  private attach(node: Node) {
+    this.nodes.set(node.spec.key, node)
     for (const joint of node.joints) {
-      const set = this.occupants.get(joint)
-      set?.delete(key)
-      if (set?.size === 0) this.occupants.delete(joint)
+      const occupants = this.occupants.get(joint)
+      if (occupants) occupants.add(node.spec.key)
+      else this.occupants.set(joint, new Set([node.spec.key]))
+    }
+  }
+
+  private detach({ spec, joints }: Node) {
+    this.nodes.delete(spec.key)
+    for (const joint of joints) {
+      const occupants = this.occupants.get(joint)
+      occupants?.delete(spec.key)
+      if (occupants?.size === 0) this.occupants.delete(joint)
     }
   }
 }

@@ -8,7 +8,12 @@ export default defineNuxtConfig({
       meta: [{ name: 'viewport', content: 'width=device-width, initial-scale=1' }],
     },
   },
-  css: ['~/assets/main.css'],
+  css: [
+    '@fontsource/barlow-condensed/600.css',
+    '@fontsource/barlow-condensed/800.css',
+    '@fontsource/barlow-condensed/800-italic.css',
+    '~/assets/main.css',
+  ],
   // Le jeu tourne uniquement dans le navigateur : pas de SSR sur la page de jeu.
   routeRules: {
     '/play': { ssr: false },
@@ -32,7 +37,7 @@ export default defineNuxtConfig({
       },
     },
     optimizeDeps: {
-      include: ['three/webgpu', '@dimforge/rapier3d-compat'],
+      include: ['three/webgpu', 'three/tsl', '@dimforge/rapier3d-compat'],
     },
   },
   eslint: {

@@ -1,11 +1,11 @@
-import { BINDINGS, type Action } from './bindings'
+import { ACTIONS, type Action, type Bindings } from './bindings'
 
 /** Durée pendant laquelle on ignore la souris juste après le verrouillage (ms). */
 const LOCK_GRACE_MS = 100
+/** Délai imposé par Chromium entre Échap et un nouveau verrouillage (ms). */
+const LOCK_RETRY_MS = 1300
 /** Au-delà, un mouvement de souris en un seul événement est considéré comme aberrant (px). */
 const MAX_MOUSE_DELTA = 400
-
-const ACTIONS = Object.keys(BINDINGS) as Action[]
 
 /** Entrées "ponctuelles" accumulées depuis le dernier tick de simulation. */
 export interface InputFrame {
@@ -33,7 +33,7 @@ export class Input {
 
   onLockChange?: (locked: boolean) => void
 
-  constructor(private readonly element: HTMLElement) {
+  constructor(private readonly element: HTMLElement, private bindings: Bindings) {
     window.addEventListener('keydown', this.onKeyDown)
     window.addEventListener('keyup', this.onKeyUp)
     window.addEventListener('blur', this.onBlur)
@@ -49,13 +49,36 @@ export class Input {
     return this._locked
   }
 
+  setBindings(bindings: Bindings) {
+    this.bindings = bindings
+    this.down.clear()
+  }
+
+  /** Verrouille la souris ; doit suivre un geste du joueur. */
   requestLock() {
-    // Promise dans les navigateurs récents, void dans les anciens : on ignore le refus.
-    Promise.resolve(this.element.requestPointerLock()).catch(() => undefined)
+    void this.tryLock().then((locked) => {
+      // Chromium refuse un nouveau verrouillage juste après Échap : on réessaie une fois.
+      if (!locked) setTimeout(() => void this.tryLock(), LOCK_RETRY_MS)
+    })
+  }
+
+  private async tryLock() {
+    if (!this.element.isConnected) return true
+    // Mouvement brut, sans l'accélération du système, quand le navigateur le permet.
+    for (const options of [{ unadjustedMovement: true }, undefined]) {
+      try {
+        await this.element.requestPointerLock(options)
+        return true
+      }
+      catch {
+        // Option non prise en charge ou verrouillage refusé.
+      }
+    }
+    return false
   }
 
   isHeld(action: Action) {
-    return BINDINGS[action].some((code) => this.down.has(code))
+    return this.bindings[action].some((code) => this.down.has(code))
   }
 
   /** -1, 0 ou 1 selon les deux actions opposées. */
@@ -68,7 +91,7 @@ export class Input {
     this.pressedCodes = new Set()
     const pressed = new Set<Action>()
     for (const action of ACTIONS) {
-      if (BINDINGS[action].some((code) => codes.has(code))) pressed.add(action)
+      if (this.bindings[action].some((code) => codes.has(code))) pressed.add(action)
     }
     const wheel = this.wheel
     this.wheel = 0
@@ -120,10 +143,13 @@ export class Input {
       this.requestLock()
       return
     }
+    e.preventDefault()
     this.press(`Mouse${e.button}`)
   }
 
   private readonly onMouseUp = (e: MouseEvent) => {
+    // Boutons latéraux : sinon le navigateur revient à la page précédente.
+    if (this._locked && e.button > 2) e.preventDefault()
     this.down.delete(`Mouse${e.button}`)
   }
 

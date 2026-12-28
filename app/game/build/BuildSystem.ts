@@ -1,73 +1,124 @@
 import * as THREE from 'three/webgpu'
 import { CONFIG } from '../config'
-import type { RAPIER, RapierModule } from '../physics/rapier'
-import { createPlankTexture } from '../world/textures'
+import { PASSABLE_GROUPS, STATIC_ONLY, type RAPIER, type RapierModule } from '../physics/rapier'
 import { computePlacement, type BuildAim, type PieceSpec, type PieceType, type Vec3 } from './BuildGrid'
-import { StructureGraph } from './Structure'
-import { isValidEdit, NO_EDIT, remainingBoxes, type TileMask } from './Edit'
+import { StructureGraph, type Collapse } from './Structure'
+import { decodeRampRoute, doorColumn, isValidEdit, NO_EDIT, rampExitDir, type EditCode } from './Edit'
+import { editSurface, pickSurface, type EditSurface, type SurfaceHit } from './EditSurface'
+import { growthOver, MATERIALS, maxHpOf, type MaterialType } from './materials'
+import { doorAngle, doorLeaf, doorLeafShape, doorRect, isAlongX, panelPoint, pieceShapes, type DoorState } from './PieceShapes'
+import { createModelGeometry, createShapeCollider, createShapeGeometry } from './pieceGeometry'
+import { buildProgress, PieceMaterialSet } from './pieceMaterials'
+import { doorModel, pieceModel } from './pieceModel'
+
+/** Identifiant du personnage qui a posé la pièce. */
+export type OwnerId = number
+
+/** Battant d'une porte : il tourne autour de sa charnière. */
+interface Door {
+  readonly column: number
+  readonly leaf: PieceMesh
+  collider: RAPIER.Collider
+  state: DoorState
+}
+
+/** Mesh d'une pièce ou d'un battant, et le plan bleu de ce qui reste à construire. */
+interface PieceMesh {
+  readonly solid: THREE.Mesh
+  readonly blueprint: THREE.Mesh
+}
 
 interface Piece {
   readonly spec: PieceSpec
-  /** Racine positionnée et orientée ; ses enfants sont les tuiles (échelle locale). */
-  readonly root: THREE.Group
+  readonly owner: OwnerId
+  readonly material: MaterialType
+  readonly model: PieceMesh
   readonly body: RAPIER.RigidBody
+  readonly maxHp: number
+  door: Door | null
   colliders: RAPIER.Collider[]
-  /** Tuiles retirées par édition. */
-  mask: TileMask
+  edit: EditCode
+  /** Pièce telle que la voit le placement : une rampe éditée monte dans son nouveau sens. */
+  effective: PieceSpec
+  /** Plan sur lequel on dessine, pour viser la pièce à travers ses trous. */
+  readonly surface: EditSurface
   hp: number
+  /** Points de vie encore à gagner avant la fin de la construction. */
+  growthLeft: number
+  readonly growthTotal: number
+  /** Temps depuis la pose (animation d'apparition). */
+  age: number
+  /** Plus rien ne la relie au sol : elle est encore là, mais va tomber. */
+  doomed: boolean
 }
 
-/** Vue en lecture seule d'une pièce, pour le mode édition. */
-export interface PieceView {
-  readonly spec: PieceSpec
-  readonly mask: TileMask
-  /** Objet dont la matrice monde définit le repère local de la pièce. */
-  readonly object: THREE.Object3D
+/** Vue en lecture seule d'une pièce. */
+export type PieceView = Readonly<Pick<Piece, 'spec' | 'owner' | 'material' | 'edit' | 'hp' | 'maxHp' | 'doomed'>> & {
+  readonly door: Readonly<Pick<Door, 'state' | 'column'>> | null
 }
 
 export interface BuildPreview {
   readonly spec: PieceSpec
   readonly valid: boolean
+  /** À poser d'un clic : le clic maintenu ne le pose pas. */
+  readonly singleClick: boolean
 }
 
-const PIECE_COLORS: Record<PieceType, string> = {
-  wall: '#e0b07a',
-  floor: '#d39a5c',
-  ramp: '#c98d4f',
-  roof: '#b9773f',
+/** Volume simple d'une forme de pièce, et ses arêtes. */
+export interface BlueprintGeometry {
+  readonly solid: THREE.BufferGeometry
+  readonly edges: THREE.BufferGeometry
 }
-const GHOST_VALID = '#4fc3ff'
+
+interface FallingPiece {
+  readonly piece: Piece
+  /** Temps restant avant sa chute (s). */
+  delay: number
+}
+
+const GHOST_VALID = '#38b6ff'
 const GHOST_INVALID = '#ff4f5e'
-const GHOST_OPACITY = 0.35
-/** Recul du point visé depuis la surface touchée, pour rester du côté du joueur. */
-const AIM_SURFACE_OFFSET = 0.05
+const GHOST_OPACITY = 0.42
+const GHOST_EDGE_OPACITY = 0.9
+/** Angle (degrés) à partir duquel une arête est tracée. */
+const EDGE_ANGLE = 20
+/** Le fantôme est un peu plus grand que la pièce, pour ne pas scintiller contre ses voisines. */
+const GHOST_SCALE = 1.004
 /** Le fantôme est dessiné après les objets opaques. */
 const GHOST_RENDER_ORDER = 10
+/** Échelle d'une pièce à l'instant de sa pose. */
+const POP_START_SCALE = 0.55
+/** Sous cette part de points de vie, une pièce paraît fissurée. */
+const DAMAGED_RATIO = 0.5
 
 /**
- * Pose, aperçu ("fantôme"), édition et destruction des constructions.
- * Chaque pièce = une racine positionnée + une ou plusieurs tuiles (mesh mis à
- * l'échelle + collider), selon ses éditions (voir `Edit.ts`).
- * Les règles d'appui (pièces reliées au sol, effondrements) sont déléguées à `StructureGraph`.
+ * Pose, aperçu ("fantôme"), édition, dégâts et destruction des constructions.
+ * Chaque pièce = un mesh + un ou plusieurs colliders, tirés des mêmes volumes
+ * (voir `PieceShapes.ts`). Les appuis et effondrements sont délégués à `StructureGraph`.
  */
 export class BuildSystem {
+  /** Une pièce disparaît (détruite ou effondrée) : débris et sons. */
+  onPieceRemoved?: (piece: PieceView) => void
+
   private readonly pieces = new Map<string, Piece>()
   private readonly byCollider = new Map<number, Piece>()
+  /** Pièces en construction ou en cours d'apparition. */
+  private readonly changing = new Set<Piece>()
+  /** Pièces qui ne tiennent plus, en attente de leur vague. */
+  private readonly falling: FallingPiece[] = []
   private readonly structure = new StructureGraph()
-  private readonly box = new THREE.BoxGeometry(1, 1, 1)
-  private readonly pyramid = createUnitPyramid()
-  private readonly geometries: Record<PieceType, THREE.BufferGeometry> = {
-    wall: this.box,
-    floor: this.box,
-    ramp: this.box,
-    roof: this.pyramid,
-  }
-
-  private readonly texture = createPlankTexture()
-  private readonly materials: Record<PieceType, THREE.MeshStandardMaterial>
+  /** Portes en train de s'ouvrir ou de se fermer. */
+  private readonly swinging = new Set<Piece>()
+  /** Géométries partagées par toutes les pièces de même forme (et de même matériau). */
+  private readonly models = new Map<string, THREE.BufferGeometry>()
+  private readonly blueprints = new Map<string, BlueprintGeometry>()
+  private readonly materials = new PieceMaterialSet()
   private readonly ghostMaterial: THREE.MeshBasicMaterial
+  private readonly ghostEdgeMaterial: THREE.LineBasicMaterial
   private readonly ghost: THREE.Mesh
+  private readonly ghostEdges: THREE.LineSegments
   private readonly ray: RAPIER.Ray
+  private readonly surfaceHit: SurfaceHit = { s: 0, t: 0, distance: 0 }
   private _preview: BuildPreview | null = null
 
   constructor(
@@ -75,18 +126,22 @@ export class BuildSystem {
     private readonly rapier: RapierModule,
     private readonly physics: RAPIER.World,
   ) {
-    const material = (type: PieceType) =>
-      new THREE.MeshStandardMaterial({ map: this.texture, color: PIECE_COLORS[type], roughness: 0.85 })
-    this.materials = { wall: material('wall'), floor: material('floor'), ramp: material('ramp'), roof: material('roof') }
-
     this.ghostMaterial = new THREE.MeshBasicMaterial({
       color: GHOST_VALID,
       transparent: true,
       opacity: GHOST_OPACITY,
       depthWrite: false,
+      side: THREE.DoubleSide,
     })
-    this.ghost = new THREE.Mesh(this.box, this.ghostMaterial)
+    this.ghostEdgeMaterial = new THREE.LineBasicMaterial({
+      color: GHOST_VALID, transparent: true, opacity: GHOST_EDGE_OPACITY, depthWrite: false,
+    })
+    this.ghost = new THREE.Mesh(new THREE.BufferGeometry(), this.ghostMaterial)
+    this.ghostEdges = new THREE.LineSegments(new THREE.BufferGeometry(), this.ghostEdgeMaterial)
+    this.ghostEdges.renderOrder = GHOST_RENDER_ORDER
+    this.ghost.add(this.ghostEdges)
     this.ghost.visible = false
+    this.ghost.scale.setScalar(GHOST_SCALE)
     this.ghost.renderOrder = GHOST_RENDER_ORDER
     scene.add(this.ghost)
 
@@ -101,220 +156,410 @@ export class BuildSystem {
     return this._preview
   }
 
+  /** Construction progressive, animations de pose et d'effondrement. */
+  update(dt: number) {
+    for (const piece of this.changing) {
+      piece.age += dt
+      if (piece.growthLeft > 0) {
+        const gain = Math.min(piece.growthLeft, growthOver(piece.material, piece.spec.type, dt))
+        piece.growthLeft -= gain
+        piece.hp += gain
+        this.refreshMaterial(piece)
+        this.refreshProgress(piece)
+      }
+      const progress = Math.min(1, piece.age / CONFIG.build.popDuration)
+      piece.model.solid.scale.setScalar(POP_START_SCALE + (1 - POP_START_SCALE) * easeOutBack(progress))
+      if (progress >= 1 && piece.growthLeft <= 0) this.changing.delete(piece)
+    }
+    for (const piece of this.swinging) this.swingDoor(piece, dt)
+    for (let i = this.falling.length - 1; i >= 0; i--) {
+      const fall = this.falling[i]!
+      fall.delay -= dt
+      if (fall.delay > 0) continue
+      this.falling.splice(i, 1)
+      // Un tir a pu la détruire entre-temps.
+      if (this.pieces.get(fall.piece.spec.key) === fall.piece) this.removePiece(fall.piece)
+    }
+  }
+
   hidePreview() {
-    this.setPreview(null)
+    this._preview = null
+    this.ghost.visible = false
   }
 
   /** Recalcule l'aperçu. `type = null` le masque (aucune pièce sélectionnée). */
-  updatePreview(type: PieceType | null, aim: BuildAim) {
+  updatePreview(type: PieceType | null, aim: BuildAim, affordable = true) {
     if (!type) {
-      this.setPreview(null)
+      this.hidePreview()
       return
     }
-    const spec = computePlacement(type, aim, (key) => this.pieces.get(key)?.spec)
-    this.setPreview({ spec, valid: this.canPlace(spec, aim.feet) })
+    const { spec: wanted, fallbacks, singleClick } = computePlacement(type, aim, this.lookup)
+    const occupied = this.pieces.has(wanted.key)
+    // Sans appui là où on vise (dans le vide), on se rabat plus près du joueur.
+    const found = occupied ? undefined : [wanted, ...fallbacks].find((candidate) => this.canPlace(candidate))
+    const spec = found ?? wanted
+    const valid = affordable && found !== undefined
+    this._preview = { spec, valid, singleClick }
+    // Emplacement déjà construit : rien à montrer.
+    this.ghost.visible = !occupied
+    const { solid, edges } = this.blueprintOf(spec, NO_EDIT)
+    this.ghost.geometry = solid
+    this.ghostEdges.geometry = edges
+    this.ghost.position.set(spec.x, spec.y, spec.z)
+    const color = valid ? GHOST_VALID : GHOST_INVALID
+    this.ghostMaterial.color.set(color)
+    this.ghostEdgeMaterial.color.set(color)
   }
 
-  /**
-   * Point visé : premier impact du rayon (décor, sol ou pièce), ramené de
-   * `AIM_SURFACE_OFFSET` vers l'origine pour rester du côté du joueur, ou point
-   * situé à `maxDistance` si rien n'est touché.
-   */
-  aimTarget(origin: THREE.Vector3, dir: THREE.Vector3, maxDistance: number, ignore: RAPIER.Collider, out: THREE.Vector3) {
-    this.ray.origin = origin
-    this.ray.dir = dir
-    const hit = this.physics.castRay(this.ray, maxDistance, true, undefined, undefined, ignore)
-    const distance = hit ? Math.max(0, hit.timeOfImpact - AIM_SURFACE_OFFSET) : maxDistance
-    return out.copy(origin).addScaledVector(dir, distance)
+  /** Distance libre dans l'axe `dir` avant le premier obstacle (décor, sol ou pièce). */
+  clearance(origin: THREE.Vector3, dir: THREE.Vector3, maxDistance: number) {
+    return this.castStatic(origin, dir, maxDistance)?.timeOfImpact ?? Infinity
   }
 
-  /** Pose la pièce de l'aperçu si l'emplacement est valide. */
-  placePreview(): PieceSpec | null {
-    const preview = this._preview
-    if (!preview?.valid || !this.place(preview.spec)) return null
-    this.setPreview({ spec: preview.spec, valid: false })
-    return preview.spec
+  canPlace(spec: PieceSpec) {
+    if (this.pieces.has(spec.key) || spec.level < 0) return false
+    const limit = CONFIG.world.halfSize
+    if (Math.abs(spec.x) > limit || Math.abs(spec.z) > limit) return false
+    // Une pièce doit toucher le sol ou une construction déjà reliée au sol.
+    return this.structure.isSupported(spec)
   }
 
-  /** Pose une pièce si elle est soutenue. Renvoie `false` sinon. */
-  place(spec: PieceSpec): boolean {
-    if (this.pieces.has(spec.key) || !this.structure.isSupported(spec)) return false
-    const root = new THREE.Group()
-    root.position.set(spec.x, spec.y, spec.z)
-    root.rotation.set(spec.pitch, spec.yaw, 0, 'YXZ')
-    root.updateMatrixWorld()
-    this.scene.add(root)
+  /** Pose une pièce si l'emplacement est libre et soutenu. Renvoie `false` sinon. */
+  place(spec: PieceSpec, owner: OwnerId, material: MaterialType, finished = false): boolean {
+    if (!this.canPlace(spec)) return false
+    const model = this.createMesh(this.modelOf(spec, NO_EDIT, material), material)
+    model.solid.position.set(spec.x, spec.y, spec.z)
+    this.scene.add(model.solid)
 
-    const { x, y, z, w } = root.quaternion
-    const body = this.physics.createRigidBody(
-      this.rapier.RigidBodyDesc.fixed().setTranslation(spec.x, spec.y, spec.z).setRotation({ x, y, z, w }),
-    )
-
-    const piece: Piece = { spec, root, body, colliders: [], mask: NO_EDIT, hp: CONFIG.build.hp[spec.type] }
+    const body = this.physics.createRigidBody(this.rapier.RigidBodyDesc.fixed().setTranslation(spec.x, spec.y, spec.z))
+    const maxHp = maxHpOf(material, spec.type)
+    const hp = finished ? maxHp : MATERIALS[material].initialHp
+    const piece: Piece = {
+      spec, owner, material, model, body, maxHp, hp,
+      door: null,
+      colliders: [],
+      edit: NO_EDIT,
+      effective: spec,
+      surface: editSurface(spec),
+      growthLeft: maxHp - hp,
+      growthTotal: maxHp - hp,
+      age: 0,
+      doomed: false,
+    }
     this.pieces.set(spec.key, piece)
-    this.buildTiles(piece)
+    this.changing.add(piece)
+    model.solid.scale.setScalar(POP_START_SCALE)
+    this.refreshProgress(piece)
+    this.rebuildColliders(piece)
     this.structure.add(spec)
     return true
   }
 
-  /** Pièce visée par le rayon, ou `null`. */
-  pieceAlongRay(origin: THREE.Vector3, dir: THREE.Vector3, maxDistance: number, ignore: RAPIER.Collider): PieceView | null {
-    this.ray.origin = origin
-    this.ray.dir = dir
-    const hit = this.physics.castRay(this.ray, maxDistance, true, undefined, undefined, ignore)
-    const piece = hit && this.byCollider.get(hit.collider.handle)
-    return piece ? this.view(piece) : null
-  }
-
-  /** Pièce existante (vue en lecture seule), ou `null` si elle a disparu. */
-  getPiece(key: string): PieceView | null {
-    const piece = this.pieces.get(key)
-    return piece ? this.view(piece) : null
+  /** Pièce visée par le rayon, ou `null` (les personnages sont ignorés). */
+  pieceAlongRay(origin: THREE.Vector3, dir: THREE.Vector3, maxDistance: number): PieceView | null {
+    const hit = this.castStatic(origin, dir, maxDistance)
+    return hit ? this.pieceOfCollider(hit.collider.handle) : null
   }
 
   /**
-   * Applique une édition (masque de tuiles retirées ; `NO_EDIT` réinitialise).
-   * Renvoie `false` si la pièce n'existe pas ou si l'édition est invalide.
+   * Pièce de `owner` à éditer dans l'axe du regard. Une pièce déjà éditée se vise aussi à
+   * travers ses trous : sinon on ne pourrait pas refermer une porte en la regardant.
    */
-  applyEdit(key: string, mask: TileMask): boolean {
+  editableAlongRay(origin: THREE.Vector3, dir: THREE.Vector3, maxDistance: number, owner: OwnerId): PieceView | null {
+    const hit = this.castStatic(origin, dir, maxDistance)
+    let found = hit ? this.pieceOfCollider(hit.collider.handle) : null
+    let nearest = hit?.timeOfImpact ?? maxDistance
+    for (const piece of this.pieces.values()) {
+      if (piece.owner !== owner || piece.edit === NO_EDIT || piece.doomed) continue
+      if (!pickSurface(piece.surface, origin, dir, nearest, this.surfaceHit)) continue
+      nearest = this.surfaceHit.distance
+      found = piece
+    }
+    return found?.owner === owner && !found.doomed ? found : null
+  }
+
+  /** Porte visée, ouverte ou fermée : on vise l'ouverture, pas le battant. */
+  doorAlongRay(origin: THREE.Vector3, dir: THREE.Vector3, maxDistance: number): PieceView | null {
+    const hit = this.castStatic(origin, dir, maxDistance)
+    const nearest = hit ? hit.timeOfImpact + CONFIG.build.thickness : maxDistance
+    for (const piece of this.pieces.values()) {
+      if (!piece.door || !pickSurface(piece.surface, origin, dir, nearest, this.surfaceHit)) continue
+      const { left, right, top } = doorRect(piece.door.column)
+      const p = (this.surfaceHit.s - 0.5) * CONFIG.build.tile
+      const q = (this.surfaceHit.t - 0.5) * CONFIG.build.height
+      if (p >= left && p <= right && q <= top) return piece
+    }
+    return null
+  }
+
+  /**
+   * Ouvre une porte du côté opposé à `from`, ou la referme. Renvoie son nouvel état, ou
+   * `null` si la pièce n'a pas de porte.
+   */
+  toggleDoor(key: string, from: Vec3): DoorState | null {
     const piece = this.pieces.get(key)
-    if (!piece || !isValidEdit(piece.spec.type, mask)) return false
-    if (piece.mask === mask) return true
-    piece.mask = mask
-    this.buildTiles(piece)
+    if (!piece?.door) return null
+    const { spec, door } = piece
+    const across = isAlongX(spec) ? from.z - spec.z : from.x - spec.x
+    door.state = door.state !== 'closed' ? 'closed' : across >= 0 ? 'negative' : 'positive'
+    this.byCollider.delete(door.collider.handle)
+    this.physics.removeCollider(door.collider, false)
+    piece.colliders.splice(piece.colliders.indexOf(door.collider), 1)
+    door.collider = this.createDoorCollider(piece, door.column, door.state)
+    this.swinging.add(piece)
+    return door.state
+  }
+
+  /** Masque l'affichage d'une pièce pendant qu'on l'édite ; ses collisions restent. */
+  setHidden(key: string, hidden: boolean) {
+    const piece = this.pieces.get(key)
+    if (piece) piece.model.solid.visible = !hidden
+  }
+
+  pieceOfCollider(handle: number): PieceView | null {
+    return this.byCollider.get(handle) ?? null
+  }
+
+  getPiece(key: string): PieceView | null {
+    return this.pieces.get(key) ?? null
+  }
+
+  /** Pièces existantes, dans l'ordre de pose. */
+  all(): IterableIterator<PieceView> {
+    return this.pieces.values()
+  }
+
+  /**
+   * Applique une édition (`NO_EDIT` réinitialise). Ce qui ne touche plus la nouvelle forme
+   * peut s'effondrer. Renvoie `false` si la pièce n'existe plus ou si l'édition est invalide.
+   */
+  applyEdit(key: string, edit: EditCode): boolean {
+    const piece = this.pieces.get(key)
+    if (!piece || piece.doomed || !isValidEdit(piece.spec.type, edit)) return false
+    if (piece.edit === edit) return true
+    const { spec, material, model } = piece
+    piece.edit = edit
+    piece.effective = spec.type === 'ramp' ? { ...spec, dir: rampExitDir(decodeRampRoute(spec, edit)) } : spec
+    model.solid.geometry = model.blueprint.geometry = this.modelOf(spec, edit, material)
+    this.rebuildColliders(piece)
+    this.rebuildDoor(piece)
+    this.collapse(this.structure.reshape(key, edit))
     return true
   }
 
+  /** Inflige des dégâts à une pièce. Renvoie `true` si elle est détruite. */
+  damage(key: string, amount: number): boolean {
+    const piece = this.pieces.get(key)
+    if (!piece) return false
+    piece.hp -= amount
+    if (piece.hp <= 0) {
+      this.destroy(key)
+      return true
+    }
+    this.refreshMaterial(piece)
+    return false
+  }
+
   /**
-   * Détruit une pièce ainsi que tout ce qui ne tient plus sans elle.
-   * Renvoie le nombre total de pièces retirées.
+   * Détruit une pièce ; tout ce qui ne tient plus sans elle s'effondre ensuite, par vagues.
+   * Renvoie le nombre total de pièces perdues.
    */
   destroy(key: string): number {
-    if (!this.pieces.has(key)) return 0
-    const removed = [key, ...this.structure.remove(key)]
-    for (const k of removed) this.removeVisual(this.pieces.get(k)!)
-    return removed.length
+    const piece = this.pieces.get(key)
+    if (!piece) return 0
+    const collapsed = this.structure.remove(key)
+    this.removePiece(piece)
+    this.collapse(collapsed)
+    return collapsed.length + 1
   }
 
-  /** Détruit la pièce touchée par le rayon (et ce qu'elle soutient). Renvoie le nombre de pièces retirées. */
-  destroyAlongRay(origin: THREE.Vector3, dir: THREE.Vector3, maxDistance: number, ignore: RAPIER.Collider) {
-    this.ray.origin = origin
-    this.ray.dir = dir
-    const hit = this.physics.castRay(this.ray, maxDistance, true, undefined, undefined, ignore)
-    const piece = hit && this.byCollider.get(hit.collider.handle)
-    return piece ? this.destroy(piece.spec.key) : 0
+  /**
+   * Programme la chute de pièces déjà sorties du graphe des appuis. Chacune reste solide
+   * jusqu'à sa vague, mais ne porte plus rien et ne s'édite plus.
+   */
+  private collapse(collapsed: readonly Collapse[]) {
+    const { collapseStep, collapseMaxDuration } = CONFIG.build
+    const lastWave = Math.max(1, collapsed.at(-1)?.wave ?? 0)
+    const step = Math.min(collapseStep, collapseMaxDuration / lastWave)
+    for (const { key, wave } of collapsed) {
+      const piece = this.pieces.get(key)!
+      piece.doomed = true
+      this.falling.push({ piece, delay: wave * step })
+    }
   }
 
+  private removePiece(piece: Piece) {
+    this.detach(piece)
+    this.scene.remove(piece.model.solid)
+    this.onPieceRemoved?.(piece)
+  }
+
+  /** Retire tout, sans débris. */
   clear() {
-    for (const piece of [...this.pieces.values()]) this.removeVisual(piece)
+    for (const piece of [...this.pieces.values()]) {
+      this.detach(piece)
+      this.scene.remove(piece.model.solid)
+    }
+    this.falling.length = 0
     this.structure.clear()
   }
 
   dispose() {
     this.clear()
     this.scene.remove(this.ghost)
-    this.box.dispose()
-    this.pyramid.dispose()
-    this.texture.dispose()
-    for (const material of Object.values(this.materials)) material.dispose()
+    for (const model of this.models.values()) model.dispose()
+    for (const { solid, edges } of this.blueprints.values()) {
+      solid.dispose()
+      edges.dispose()
+    }
+    this.materials.dispose()
     this.ghostMaterial.dispose()
+    this.ghostEdgeMaterial.dispose()
   }
 
-  private setPreview(preview: BuildPreview | null) {
-    this._preview = preview
-    this.ghost.visible = preview !== null
-    if (!preview) return
-    this.ghost.geometry = this.geometries[preview.spec.type]
-    applyTransform(this.ghost, preview.spec)
-    this.ghostMaterial.color.set(preview.valid ? GHOST_VALID : GHOST_INVALID)
+  private readonly lookup = (key: string) => this.pieces.get(key)?.effective
+
+  private castStatic(origin: THREE.Vector3, dir: THREE.Vector3, maxDistance: number) {
+    this.ray.origin = origin
+    this.ray.dir = dir
+    return this.physics.castRay(this.ray, maxDistance, true, undefined, STATIC_ONLY)
   }
 
-  private view(piece: Piece): PieceView {
-    return { spec: piece.spec, mask: piece.mask, object: piece.root }
+  /** Volume simple d'une pièce, éditée ou non : aperçu de pose et plan d'édition. */
+  blueprintOf(spec: PieceSpec, edit: EditCode): BlueprintGeometry {
+    const key = shapeKey(spec, edit)
+    let blueprint = this.blueprints.get(key)
+    if (!blueprint) {
+      const column = doorColumn(spec.type, edit)
+      const leaf = column === null ? [] : [doorLeafShape(spec, column, 'closed')]
+      const solid = createShapeGeometry([...pieceShapes(spec, edit), ...leaf])
+      blueprint = { solid, edges: new THREE.EdgesGeometry(solid, EDGE_ANGLE) }
+      this.blueprints.set(key, blueprint)
+    }
+    return blueprint
   }
 
-  /** (Re)construit les tuiles d'une pièce (meshes + colliders) selon son masque d'édition. */
-  private buildTiles(piece: Piece) {
+  private modelOf(spec: PieceSpec, edit: EditCode, material: MaterialType) {
+    const key = `${material}:${shapeKey(spec, edit)}`
+    let model = this.models.get(key)
+    if (!model) {
+      model = createModelGeometry(pieceModel(spec, edit, material))
+      this.models.set(key, model)
+    }
+    return model
+  }
+
+  private doorModelOf(spec: PieceSpec, column: number, material: MaterialType) {
+    const key = `${material}:door:${isAlongX(spec) ? 'x' : 'z'}`
+    let model = this.models.get(key)
+    if (!model) {
+      model = createModelGeometry(doorModel(spec, column, material))
+      this.models.set(key, model)
+    }
+    return model
+  }
+
+  private createMesh(geometry: THREE.BufferGeometry, material: MaterialType): PieceMesh {
+    const { intact, blueprint } = this.materials.get(material)
+    const solid = new THREE.Mesh(geometry, intact)
+    solid.castShadow = true
+    solid.receiveShadow = true
+    const plan = new THREE.Mesh(geometry, blueprint)
+    solid.add(plan)
+    return { solid, blueprint: plan }
+  }
+
+  /** Remplace le battant après une édition : une porte neuve est fermée. */
+  private rebuildDoor(piece: Piece) {
+    const { spec, material, model } = piece
+    if (piece.door) model.solid.remove(piece.door.leaf.solid)
+    this.swinging.delete(piece)
+    piece.door = null
+    const column = doorColumn(spec.type, piece.edit)
+    if (column === null) return
+    const leaf = this.createMesh(this.doorModelOf(spec, column, material), material)
+    const { x, y, z } = panelPoint(spec, doorLeaf(column).hinge, 0)
+    leaf.solid.position.set(x, y, z)
+    model.solid.add(leaf.solid)
+    piece.door = { column, leaf, state: 'closed', collider: this.createDoorCollider(piece, column, 'closed') }
+    this.refreshMaterial(piece)
+    this.refreshProgress(piece)
+  }
+
+  private createDoorCollider(piece: Piece, column: number, state: DoorState) {
+    const desc = createShapeCollider(this.rapier, doorLeafShape(piece.spec, column, state))
+    if (state !== 'closed') desc.setCollisionGroups(PASSABLE_GROUPS)
+    return this.addCollider(piece, desc)
+  }
+
+  private swingDoor(piece: Piece, dt: number) {
+    const door = piece.door!
+    const { rotation } = door.leaf.solid
+    const target = doorAngle(piece.spec, door.state)
+    const step = ((Math.PI / 2) / CONFIG.build.doorDuration) * dt
+    rotation.y += THREE.MathUtils.clamp(target - rotation.y, -step, step)
+    if (rotation.y === target) this.swinging.delete(piece)
+  }
+
+  private rebuildColliders(piece: Piece) {
+    this.releaseColliders(piece)
+    for (const shape of pieceShapes(piece.spec, piece.edit)) {
+      this.addCollider(piece, createShapeCollider(this.rapier, shape))
+    }
+  }
+
+  private addCollider(piece: Piece, desc: RAPIER.ColliderDesc) {
+    const collider = this.physics.createCollider(desc, piece.body)
+    piece.colliders.push(collider)
+    this.byCollider.set(collider.handle, piece)
+    return collider
+  }
+
+  private releaseColliders(piece: Piece) {
     for (const collider of piece.colliders) {
       this.byCollider.delete(collider.handle)
       this.physics.removeCollider(collider, false)
     }
-    piece.root.clear()
     piece.colliders = []
+  }
 
-    const { spec } = piece
-    for (const box of remainingBoxes(spec, piece.mask)) {
-      const mesh = new THREE.Mesh(this.geometries[spec.type], this.materials[spec.type])
-      mesh.position.set(box.center.x, box.center.y, box.center.z)
-      mesh.scale.set(box.size.x, box.size.y, box.size.z)
-      mesh.castShadow = true
-      mesh.receiveShadow = true
-      piece.root.add(mesh)
+  private refreshMaterial(piece: Piece) {
+    // Une pièce en construction n'est pas abîmée : on compare à ce qu'elle devrait avoir.
+    const damaged = piece.hp < (piece.maxHp - piece.growthLeft) * DAMAGED_RATIO
+    const { intact, damaged: cracked } = this.materials.get(piece.material)
+    const material = damaged ? cracked : intact
+    piece.model.solid.material = material
+    if (piece.door) piece.door.leaf.solid.material = material
+  }
 
-      const desc = this.colliderShape(spec.type, box.size).setTranslation(box.center.x, box.center.y, box.center.z)
-      const collider = this.physics.createCollider(desc, piece.body)
-      piece.colliders.push(collider)
-      this.byCollider.set(collider.handle, piece)
+  /** Montre les éléments déjà posés, et le reste en plan bleu. */
+  private refreshProgress({ model, door, growthLeft, growthTotal }: Piece) {
+    const progress = buildProgress(growthTotal > 0 ? 1 - growthLeft / growthTotal : 1)
+    for (const mesh of door ? [model, door.leaf] : [model]) {
+      mesh.solid.userData.progress = mesh.blueprint.userData.progress = progress
+      mesh.blueprint.visible = growthLeft > 0
     }
-    piece.root.updateMatrixWorld(true)
   }
 
-  /** Forme de collision d'une tuile de dimensions `size`, centrée sur l'origine. */
-  private colliderShape(type: PieceType, size: Vec3): RAPIER.ColliderDesc {
-    const hx = size.x / 2
-    const hy = size.y / 2
-    const hz = size.z / 2
-    if (type !== 'roof') return this.rapier.ColliderDesc.cuboid(hx, hy, hz)
-    // Pyramide : enveloppe convexe des 4 coins de la base et du sommet.
-    const points = new Float32Array([-hx, -hy, -hz, hx, -hy, -hz, hx, -hy, hz, -hx, -hy, hz, 0, hy, 0])
-    const hull = this.rapier.ColliderDesc.convexHull(points)
-    if (!hull) throw new Error('Impossible de créer le collider d\'un toit')
-    return hull
-  }
-
-  /** Retire meshes et colliders (le graphe de structure est géré par l'appelant). */
-  private removeVisual(piece: Piece) {
-    this.scene.remove(piece.root)
+  /** Retire la pièce de la simulation ; son mesh reste à la charge de l'appelant. */
+  private detach(piece: Piece) {
     for (const collider of piece.colliders) this.byCollider.delete(collider.handle)
     this.physics.removeRigidBody(piece.body)
     this.pieces.delete(piece.spec.key)
-  }
-
-  private canPlace(spec: PieceSpec, playerFeet: Vec3) {
-    if (this.pieces.has(spec.key) || spec.level < 0) return false
-    const limit = CONFIG.world.halfSize
-    if (Math.abs(spec.x) > limit || Math.abs(spec.z) > limit) return false
-    // Une pièce doit toucher le sol ou une construction déjà reliée au sol.
-    if (!this.structure.isSupported(spec)) return false
-    // Un mur ne peut pas traverser le joueur (sols et rampes le remontent dessus).
-    return spec.type !== 'wall' || !wallOverlapsPlayer(spec, playerFeet)
+    this.changing.delete(piece)
+    this.swinging.delete(piece)
   }
 }
 
-/** Test boîte (mur) contre boîte englobante du joueur. */
-function wallOverlapsPlayer(spec: PieceSpec, feet: Vec3) {
-  const { radius, height } = CONFIG.player
-  const overlapX = Math.abs(feet.x - spec.x) < radius + spec.sx / 2
-  const overlapZ = Math.abs(feet.z - spec.z) < radius + spec.sz / 2
-  const overlapY = feet.y < spec.y + spec.sy / 2 && feet.y + height > spec.y - spec.sy / 2
-  return overlapX && overlapY && overlapZ
+/** Interpolation avec un léger dépassement, pour une pose qui "claque". */
+function easeOutBack(t: number) {
+  const overshoot = 1.7
+  const p = t - 1
+  return 1 + (overshoot + 1) * p * p * p + overshoot * p * p
 }
 
-/**
- * Pyramide à base carrée de côté 1 et de hauteur 1, centrée sur l'origine
- * (comme le cube unitaire), avec des faces planes.
- */
-function createUnitPyramid() {
-  // Un cône à 4 segments a ses sommets sur les axes : on le tourne de 45°
-  // pour aligner la base sur la grille (rayon 1/√2 => côté 1).
-  const geometry = new THREE.ConeGeometry(Math.SQRT1_2, 1, 4, 1).toNonIndexed()
-  geometry.rotateY(Math.PI / 4)
-  geometry.computeVertexNormals()
-  return geometry
-}
-
-function applyTransform(mesh: THREE.Mesh, spec: PieceSpec) {
-  mesh.position.set(spec.x, spec.y, spec.z)
-  mesh.scale.set(spec.sx, spec.sy, spec.sz)
-  mesh.rotation.set(spec.pitch, spec.yaw, 0, 'YXZ')
+/** Deux pièces de même clé ont la même forme, à leur position près. */
+function shapeKey(spec: PieceSpec, edit: EditCode) {
+  const orientation = spec.type === 'wall' ? (spec.sx > spec.sz ? 'x' : 'z') : spec.type === 'ramp' ? spec.dir : ''
+  return `${spec.type}:${orientation}:${edit}`
 }

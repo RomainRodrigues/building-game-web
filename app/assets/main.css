@@ -1,11 +1,47 @@
 :root {
-  --accent: #4fc3ff;
-  --accent-2: #ffd34f;
-  --bg: #0d1220;
-  --panel: rgba(10, 16, 30, 0.72);
-  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
-  color: #f2f5fa;
+  --accent: #ffd43b;
+  --accent-ink: #1c1a05;
+  --health: #5fdc55;
+  --shield: #38b0ff;
+  --danger: #ff4d5e;
+  --bg: #0c1a3a;
+  --panel: rgba(10, 20, 48, 0.78);
+  --line: rgba(255, 255, 255, 0.18);
+  --wood: #e0a35c;
+  --stone: #d08a70;
+  --metal: #a9c0d6;
+  font-family: 'Barlow Condensed', 'Arial Narrow', system-ui, sans-serif;
+  font-weight: 600;
+  font-size: 18px;
+  color: #f4f8ff;
   background: var(--bg);
 }
 * { box-sizing: border-box; }
-html, body, #__nuxt { margin: 0; height: 100%; overflow: hidden; }
+html, body, #__nuxt { margin: 0; height: 100%; }
+button, input, select { font: inherit; color: inherit; }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+
+.title {
+  margin: 0;
+  font-weight: 800;
+  font-style: italic;
+  line-height: 0.95;
+  text-transform: uppercase;
+}
+
+.button {
+  padding: 12px 20px;
+  font-weight: 800;
+  font-size: 20px;
+  text-align: center;
+  text-decoration: none;
+  text-transform: uppercase;
+  color: inherit;
+  background: rgba(255, 255, 255, 0.1);
+  border: 0;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.button:hover { background: rgba(255, 255, 255, 0.2); }
+.button.primary { color: var(--accent-ink); background: var(--accent); }
+.button.primary:hover { background: #ffe273; }
