@@ -171,6 +171,7 @@ const harvests = computed(() => ofType('harvest'))
         v-if="hud.editValid"
         class="confirm"
       ><kbd>{{ label('edit') }}</kbd> Valider</span>
+      <span v-else-if="hud.editing === 'ramp'">Relie une autre case</span>
       <span
         v-else
         class="forbidden"

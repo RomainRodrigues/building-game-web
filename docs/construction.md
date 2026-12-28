@@ -302,13 +302,18 @@ Pour ajouter une forme : un `yield` dans `wallCatalogue`, avec son image dans un
 | Geste | Forme |
 |---|---|
 | D'un milieu de côté à **un autre milieu de côté** | Escalier entier, qui monte du côté de départ vers celui d'en face |
-| D'un coin au coin voisin (3 tuiles) | Demi-escalier |
-| Jusqu'au coin suivant (5 tuiles) | **L** : palier plat dans le virage |
-| Jusqu'au dernier coin (7 tuiles) | **U** : deux paliers |
+| D'un coin au coin voisin | Demi-escalier |
+| Jusqu'au coin suivant | **L** : palier plat dans le virage |
+| Jusqu'au dernier coin | **U** : deux paliers |
+
+**La première tuile décide** : depuis un coin, seuls les coins comptent, et les petites tuiles
+entre eux se remplissent seules ; depuis un milieu de côté, seuls les milieux comptent. Un
+escalier n'est donc jamais une forme interdite. Avec une seule tuile, le trajet est incomplet :
+valider ne change rien.
 
 Pour un escalier entier, **seul le départ compte** : viser le milieu voisin en diagonale suffit,
 ce qui est plus court que de traverser la case. Revenir en arrière pendant le geste raccourcit
-le trajet, et une tuile sautée par un geste rapide est ajoutée.
+le trajet.
 
 Un escalier étroit a un **garde-corps** du côté du vide, et autour de ses paliers.
 

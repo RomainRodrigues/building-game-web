@@ -268,10 +268,10 @@ export class EditSystem {
     }
   }
 
-  private refreshTiles({ spec, gesture, hovered, drawing }: Session) {
+  private refreshTiles({ spec, gesture, hovered }: Session) {
     const ramp = spec.type === 'ramp'
-    // Un trajet d'escalier en cours de tracé n'est pas une erreur.
-    const invalid = gesture.code === null && !(ramp && drawing)
+    // Un trajet d'escalier n'est jamais interdit, seulement incomplet.
+    const invalid = gesture.code === null && !ramp
     this.hover.visible = false
     for (const { tile, mesh, chevron } of this.views) {
       const selected = gesture.isSelected(tile)

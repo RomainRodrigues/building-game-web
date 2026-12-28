@@ -17,7 +17,7 @@ import {
 } from './Edit'
 
 export interface EditGesture {
-  /** Édition dessinée, ou `null` si elle n'est pas permise (ou pas encore finie). */
+  /** Édition dessinée, ou `null` si elle n'est pas permise (ou, pour une rampe, pas encore finie). */
   readonly code: EditCode | null
   /** Clic enfoncé sur une tuile. Renvoie `true` si le dessin change (idem `drag`). */
   press(tile: number): boolean
@@ -78,22 +78,20 @@ class TileGesture implements EditGesture {
   }
 }
 
-/**
- * Tuiles d'une rampe, dans le sens horaire (vu de dessus). Les coins ont un rang pair, les
- * milieux de côté un rang impair :
+/*
+ * Tuiles d'une rampe, vues de dessus : quatre coins (grandes) et quatre milieux de côté (petites).
  *
  *     0 1 2
  *     3   5
  *     6 7 8
  */
-const RING = [0, 1, 2, 5, 8, 7, 6, 3] as const
+
 /** Côté de la case où se trouve chaque milieu. */
 const SIDE_DIR: Readonly<Record<number, Dir>> = { 1: 0, 3: 1, 7: 2, 5: 3 }
-/** Un U fait trois côtés : au-delà, le trajet se refermerait sur lui-même. */
-const MAX_TRAIL = RING.length - 1
+/** Un U passe par les quatre coins : au-delà, le trajet se refermerait sur lui-même. */
+const MAX_CORNERS = 4
 
 const isSide = (tile: number) => SIDE_DIR[tile] !== undefined
-const ringIndex = (tile: number) => RING.indexOf(tile as (typeof RING)[number])
 const opposite = (dir: Dir) => ((dir + 2) % 4) as Dir
 /** Quart de case sous une tuile de coin, et inversement. */
 const quarterOf = (corner: number) => (corner >= 6 ? 2 : 0) + (corner % 3 === 2 ? 1 : 0)
@@ -104,19 +102,20 @@ const sideOf = (dir: Dir) => ([1, 3, 7, 5] as const)[dir]
 const between = (from: number, to: number) => (cornerOf(from) + cornerOf(to)) / 2
 
 /**
- * Rampe : on trace le trajet, du bas vers le haut, sur l'anneau de huit tuiles.
- *  - d'un milieu de côté vers un autre (en face, ou voisin en diagonale) : escalier pleine
- *    largeur, du côté de départ vers le côté opposé ;
- *  - depuis un coin : 3 tuiles = demi-escalier, 5 = L, 7 = U. Revenir en arrière
- *    raccourcit le trajet ;
- *  - tuile par tuile, au clic : chaque clic prolonge le trajet s'il le touche.
+ * Rampe : on trace le trajet, du bas vers le haut. La PREMIÈRE tuile décide des autres :
+ *  - depuis un milieu de côté, seuls les milieux comptent. En rejoindre un autre (en face, ou
+ *    voisin en diagonale) donne un escalier pleine largeur, du côté de départ vers l'opposé ;
+ *  - depuis un coin, seuls les coins comptent, et les petites tuiles entre eux suivent :
+ *    2 coins = demi-escalier, 3 = L, 4 = U. Le trajet n'est donc jamais coupé entre deux coins.
+ *    Revenir en arrière le raccourcit ;
+ *  - au clic, chaque coin voisin prolonge le trajet.
  */
 class RampGesture implements EditGesture {
   private route: RampRoute
-  /** Tuiles parcourues, même si le trajet est incomplet ; vide si rien n'est dessiné. */
+  /** Tuiles choisies, toutes des coins ou toutes des milieux ; vide si rien n'est dessiné. */
   private trail: number[] = []
-  /** Le dernier clic a prolongé un trajet : s'il devient un glissé, il en commence un autre. */
-  private extended = false
+  /** Clic qui n'a pas commencé de trajet : s'il devient un glissé, c'est lui le départ. */
+  private pressed: number | null = null
 
   constructor(private readonly spec: PieceSpec, initial: EditCode) {
     this.route = decodeRampRoute(spec, initial)
@@ -128,15 +127,26 @@ class RampGesture implements EditGesture {
   }
 
   press(tile: number) {
-    this.extended = this.trail.length > 0 && !this.trail.includes(tile) && this.walkTo(tile)
-    if (!this.extended) this.trail = [tile]
+    this.pressed = null
+    const corners = this.trail.length > 0 && !isSide(this.trail[0]!)
+    if (corners && (isSide(tile) || (!this.trail.includes(tile) && this.walkTo(tile)))) {
+      this.pressed = tile
+      return !isSide(tile)
+    }
+    this.trail = [tile]
     return true
   }
 
   drag(tile: number) {
-    if (tile === this.trail.at(-1)) return false
-    if (this.extended) this.trail = [this.trail.at(-1)!]
-    this.extended = false
+    const { pressed } = this
+    if (tile === (pressed ?? this.trail.at(-1))) return false
+    if (pressed !== null) {
+      // D'un coin cliqué, on frôle une petite tuile : elle ne compte pas.
+      if (isSide(tile) && !isSide(pressed)) return false
+      // Une petite tuile cliquée en chemin n'est un départ que si l'on va vers une autre.
+      if (isSide(tile) === isSide(pressed)) this.trail = [pressed]
+      this.pressed = null
+    }
     return this.walkTo(tile)
   }
 
@@ -156,12 +166,8 @@ class RampGesture implements EditGesture {
       const i = route.path.findIndex((quarter, k) => k > 0 && tile === between(route.path[k - 1]!, quarter))
       return i < 0 ? null : stepDir(route.path[i - 1]!, route.path[i]!)
     }
-    const i = this.trail.indexOf(tile)
-    if (i < 0) return null
-    if (i === 0) return opposite(SIDE_DIR[tile]!)
-    // Trajet en cours : on s'éloigne du coin précédent, vers l'autre coin du même côté.
-    const previous = this.trail[i - 1]!
-    return stepDir(quarterOf(previous), quarterOf(2 * tile - previous))
+    // Une seule petite tuile : elle indique déjà où l'on va.
+    return tile === this.trail[0] ? opposite(SIDE_DIR[tile]!) : null
   }
 
   rotate() {
@@ -175,23 +181,22 @@ class RampGesture implements EditGesture {
     this.trail = []
   }
 
-  /** Escalier dessiné, ou `null` tant que le trajet est incomplet. */
+  /** Escalier dessiné, ou `null` tant qu'il n'y a qu'une tuile. */
   private drawnRoute(): RampRoute | null {
     const { trail } = this
     const [start] = trail
     if (start === undefined) return this.route
-    if (isSide(start)) return trail.length > 1 ? { kind: 'full', dir: opposite(SIDE_DIR[start]!) } : null
-    const complete = trail.length > 2 && !isSide(trail.at(-1)!)
-    return complete ? { kind: 'narrow', path: trail.filter((tile) => !isSide(tile)).map(quarterOf) } : null
+    if (trail.length === 1) return null
+    return isSide(start) ? { kind: 'full', dir: opposite(SIDE_DIR[start]!) } : { kind: 'narrow', path: trail.map(quarterOf) }
   }
 
+  /** Continue le trajet jusqu'à une tuile. Renvoie `false` si elle n'y change rien. */
   private walkTo(tile: number) {
     const { trail } = this
     const start = trail[0]!
     const last = trail.at(-1)!
+    if (isSide(tile) !== isSide(start) || tile === last) return false
     if (isSide(start)) {
-      // Seuls le départ et l'arrivée comptent : traverser un coin ne change rien.
-      if (!isSide(tile) || tile === last) return false
       trail.length = 1
       if (tile !== start) trail.push(tile)
       return true
@@ -199,22 +204,12 @@ class RampGesture implements EditGesture {
     const visited = trail.indexOf(tile)
     if (visited >= 0) {
       // Un U qui revient sur son départ ne s'efface pas.
-      if (visited === 0 && trail.length === MAX_TRAIL) return false
+      if (visited === 0 && trail.length === MAX_CORNERS) return false
       trail.length = visited + 1
       return true
     }
-    if (trail.length >= MAX_TRAIL) return false
-    const from = ringIndex(last)
-    const ahead = (ringIndex(tile) - from + RING.length) % RING.length
-    const turn = ahead <= 2 ? 1 : RING.length - 1
-    const distance = Math.min(ahead, RING.length - ahead)
-    // Un geste rapide peut couper un coin : la tuile sautée est ajoutée.
-    if (distance > 2) return false
-    if (distance === 2) {
-      const skipped = RING[(from + turn) % RING.length]!
-      if (trail.includes(skipped)) return false
-      trail.push(skipped)
-    }
+    // On ne traverse pas la case en diagonale.
+    if (stepDir(quarterOf(last), quarterOf(tile)) === null) return false
     trail.push(tile)
     return true
   }

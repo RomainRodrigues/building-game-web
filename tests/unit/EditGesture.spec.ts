@@ -83,40 +83,69 @@ describe('rampe', () => {
     expect(route(drawn(1, 3, 1))).toBeNull()
   })
 
-  it('donne un demi-escalier en 3 tuiles, un L en 5, un U en 7', () => {
-    const gesture = drawn(6, 3)
-    expect(gesture.code).toBeNull()
-    gesture.drag(0)
+  it('depuis un coin : 2 coins font un demi-escalier, 3 un L, 4 un U', () => {
+    const gesture = drawn(6, 0)
     expect(route(gesture)).toEqual({ kind: 'narrow', path: [2, 0] })
-    gesture.drag(1)
-    expect(gesture.code).toBeNull()
     gesture.drag(2)
     expect(route(gesture)).toEqual({ kind: 'narrow', path: [2, 0, 1] })
-    gesture.drag(5)
     gesture.drag(8)
     expect(route(gesture)).toEqual({ kind: 'narrow', path: [2, 0, 1, 3] })
     // Le trajet ne se referme pas sur lui-même.
-    for (const tile of [7, 6]) expect(gesture.drag(tile)).toBe(false)
+    expect(gesture.drag(6)).toBe(false)
     // Revenir en arrière le raccourcit.
     gesture.drag(2)
     expect(route(gesture)).toEqual({ kind: 'narrow', path: [2, 0, 1] })
   })
 
-  it('ajoute la tuile sautée par un geste rapide, sans traverser la case', () => {
-    expect(route(drawn(6, 0, 2))).toEqual({ kind: 'narrow', path: [2, 0, 1] })
-    expect(route(drawn(6, 3, 1, 2))).toEqual({ kind: 'narrow', path: [2, 0, 1] })
-    expect(drawn(6, 2).code).toBeNull()
+  it('depuis un coin, les petites tuiles ne comptent pas : le trajet reste toujours complet', () => {
+    const gesture = drawn(6, 0)
+    for (const side of [3, 1, 5, 7]) {
+      expect(gesture.drag(side)).toBe(false)
+      expect(route(gesture)).toEqual({ kind: 'narrow', path: [2, 0] })
+    }
+    expect(route(drawn(6, 3, 0, 1, 2, 5))).toEqual({ kind: 'narrow', path: [2, 0, 1] })
+    // Relâcher sur la petite tuile qui suit le départ : rien n'est encore choisi.
+    expect(drawn(6, 3).isSelected(3)).toBe(false)
   })
 
-  it('se dessine aussi tuile par tuile, au clic', () => {
-    const gesture = createGesture(ramp, NO_EDIT)
-    for (const tile of [6, 3, 0, 1, 2]) stroke(gesture, tile)
-    expect(route(gesture)).toEqual({ kind: 'narrow', path: [2, 0, 1] })
-    // Une tuile déjà parcourue commence un nouveau trajet.
-    stroke(gesture, 6)
-    expect(gesture.isSelected(2)).toBe(false)
-    for (const tile of [7, 1]) stroke(gesture, tile)
-    expect(gesture.isSelected(0)).toBe(false)
+  it('n\'accepte aucun tracé interdit, quel que soit le geste', () => {
+    const tiles = [0, 1, 2, 3, 5, 6, 7, 8]
+    for (const a of tiles) {
+      for (const b of tiles) {
+        for (const c of tiles) {
+          const dragged = drawn(a, b, c)
+          const clicked = createGesture(ramp, NO_EDIT)
+          for (const tile of [a, b, c]) stroke(clicked, tile)
+          for (const gesture of [dragged, clicked]) {
+            // Incomplet seulement s'il n'y a qu'une tuile.
+            const count = tiles.filter((tile) => gesture.isSelected(tile)).length
+            expect(gesture.code !== null || count === 1, [a, b, c].join()).toBe(true)
+          }
+        }
+      }
+    }
+  })
+
+  it('ne traverse pas la case en diagonale', () => {
+    expect(drawn(6, 2).code).toBeNull()
+    expect(route(drawn(6, 2, 0))).toEqual({ kind: 'narrow', path: [2, 0] })
+  })
+
+  it('se dessine aussi au clic, avec ou sans les petites tuiles', () => {
+    for (const tiles of [[6, 0, 2], [6, 3, 0, 1, 2]]) {
+      const gesture = createGesture(ramp, NO_EDIT)
+      for (const tile of tiles) stroke(gesture, tile)
+      expect(route(gesture)).toEqual({ kind: 'narrow', path: [2, 0, 1] })
+      // Un coin déjà parcouru commence un nouveau trajet.
+      stroke(gesture, 6)
+      expect(gesture.isSelected(2)).toBe(false)
+    }
+  })
+
+  it('un glissé entre deux petites tuiles remplace un trajet de coins', () => {
+    const gesture = drawn(6, 0)
+    stroke(gesture, 7, 1)
+    expect(route(gesture)).toEqual({ kind: 'full', dir: 0 })
   })
 
   it('remplace l\'ancien dessin par un nouveau tracé', () => {
@@ -134,8 +163,8 @@ describe('rampe', () => {
     const turn = drawn(6, 3, 0, 1, 2)
     expect(shown(turn)).toEqual([0, 1, 2, 3, 6])
     expect(arrows(turn)).toEqual([3, 0, null, null])
-    // Trajet incomplet : la dernière tuile indique déjà où l'on va.
-    expect(arrows(drawn(6, 3))).toEqual([null, 0, null, null])
+    // Trajet incomplet : une petite tuile indique déjà où l'on va.
+    expect(arrows(drawn(6))).toEqual([null, null, null, null])
     expect(arrows(drawn(7))).toEqual([null, null, null, 0])
   })
 
