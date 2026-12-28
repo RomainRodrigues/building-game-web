@@ -323,7 +323,10 @@ export class Game {
   }
 
   private setPiece(piece: PieceType | null) {
-    if (piece !== this.piece) this.rampRotation = 0
+    if (piece !== this.piece) {
+      this.rampRotation = 0
+      this.turboCooldown = 0
+    }
     if (piece) {
       this.lastPiece = piece
       this.player.arsenal.interrupt()
@@ -351,7 +354,10 @@ export class Game {
     const repeats = this.input.isHeld('fire') && !this.fireSpent && this.turboCooldown <= 0 && !preview?.singleClick
     const wantsPlace = pressed.has('fire') || repeats
     if (this.piece && wantsPlace && preview?.valid && arena.buildFor(player, preview.spec, this.material)) {
-      this.turboCooldown = CONFIG.build.turboDelay
+      // Un repli porte la pièce voulue : un simple clic ne doit pas poser les deux. Sauf pour un
+      // mur, où l'on regarde déjà vers le haut : les « 90 » enchaînent les deux étages.
+      const { turboDelay, fallbackDelay } = CONFIG.build
+      this.turboCooldown = preview.isFallback && this.piece !== 'wall' ? fallbackDelay : turboDelay
       arena.build.hidePreview()
     }
 

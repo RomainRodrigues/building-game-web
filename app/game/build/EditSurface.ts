@@ -78,3 +78,38 @@ export function pickSurface({ origin, u, v }: EditSurface, from: Vec3, dir: Vec3
   out.distance = distance
   return true
 }
+
+/** Pièce éditée, avec son plan de dessin. */
+export interface EditedPiece {
+  readonly spec: PieceSpec
+  readonly surface: EditSurface
+}
+
+/**
+ * Pièce à éditer dans l'axe du regard. C'est celle qu'on VOIT, à deux exceptions près :
+ *  - un mur ou un sol édité se vise aussi à travers ses trous, sinon on ne pourrait pas
+ *    refermer une porte en la regardant ;
+ *  - un escalier ou un toit édité se vise aussi dans le vide de sa case, mais seulement s'il n'y
+ *    a rien d'autre à éditer : le sol qu'on voit à côté de lui passe avant.
+ * @param seen Pièce touchée par le regard, si on peut l'éditer.
+ * @param edited Pièces éditées qu'on peut rééditer.
+ * @param distance Distance libre dans l'axe du regard, limitée à la portée.
+ */
+export function editTarget<P extends EditedPiece>(
+  seen: P | null, edited: readonly P[], from: Vec3, dir: Vec3, distance: number,
+): P | null {
+  const isPanel = ({ spec }: P) => spec.type === 'wall' || spec.type === 'floor'
+  return nearestSurface(edited.filter(isPanel), from, dir, distance)
+    ?? seen
+    ?? nearestSurface(edited.filter((piece) => !isPanel(piece)), from, dir, distance)
+}
+
+function nearestSurface<P extends EditedPiece>(pieces: readonly P[], from: Vec3, dir: Vec3, maxDistance: number): P | null {
+  const hit: SurfaceHit = { s: 0, t: 0, distance: maxDistance }
+  let nearest: P | null = null
+  for (const piece of pieces) {
+    // `hit.distance` se rapproche à chaque pièce touchée.
+    if (pickSurface(piece.surface, from, dir, hit.distance, hit)) nearest = piece
+  }
+  return nearest
+}

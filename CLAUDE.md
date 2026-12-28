@@ -70,7 +70,8 @@ pnpm build        # build de production
   Les types viennent de `app/game/physics/rapier.ts`.
 - **Placement depuis la case du joueur** : `computePlacement` ne dépend que des pieds, du regard
   et de la distance libre devant la tête (`BuildAim`). Un mur va sur le bord avant de la
-  case du joueur ; sols, rampes et toits dans l'une des 8 cases autour, ou la sienne. Toute règle ajoutée doit être couverte par un test.
+  case du joueur ; sols, rampes et toits dans l'une des 8 cases autour, ou la sienne. Une case occupée ne fait
+  jamais viser plus loin : il faut avancer. Toute règle ajoutée doit être couverte par un test.
 - **Pas de dérive en pente** : à l'arrêt, le joueur ne bouge plus du tout (`Motor.move`).
 - **Intégrité structurelle** : toute pose passe par `StructureGraph.isSupported`, et toute
   destruction par `BuildSystem.destroy` (qui gère les effondrements). Ne jamais retirer

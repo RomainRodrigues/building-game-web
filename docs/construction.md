@@ -100,11 +100,21 @@ proche). Le réticule ne choisit pas une case lointaine : on construit chez soi 
 |---|---|
 | Mur | Sur le **bord avant de sa case**, où qu'on s'y tienne : tourner sur soi-même construit une boîte. |
 | Sol, rampe, toit | Dans la case **de devant** si le bord avant est à moins de 4 m (`build.aimReach`), dans la case **en diagonale** si on regarde vers un coin, sinon dans **sa** case. |
-| Sol | Si sa case en a déjà un, il avance d'une case, sauf derrière un mur. |
-| Rampe | Monte dans le sens du regard, plus un quart de tour par appui sur **R**. Posée depuis une rampe de même sens, elle la **prolonge**. En haut d'une rampe, après avoir tourné, elle reste dans sa case si le bord avant est à plus d'une demi-case (`TURN_REACH`). |
+| Rampe | Monte dans le sens du regard, plus un quart de tour par appui sur **R**. Posée depuis une rampe de même sens, elle la **prolonge**, dès que le regard passe par-dessus son sommet. En haut d'une rampe, après avoir tourné, elle reste dans sa case si le bord avant est à plus d'une demi-case (`TURN_REACH`). |
 | Toit | Si le volume contient une rampe, il se pose au-dessus d'elle. |
 
 On peut donc construire dans les **8 cases** autour de la sienne, et dans la sienne.
+
+**Une pièce à la fois.** La case visée ne dépend pas de ce qui est déjà posé : si elle est
+occupée, rien ne se pose plus loin. Pour la pièce suivante, il faut **avancer** sur celle qu'on
+vient de poser. Sur une rampe, il faut en plus que le regard, à l'aplomb du bord avant, atteigne
+l'étage du dessus :
+
+| Regard | Rampe suivante à partir de |
+|---|---|
+| 17° vers le haut | 30 % de la montée |
+| Horizontal | 55 % |
+| 17° vers le bas | 70 % |
 
 **Diagonale.** Depuis le milieu d'une case, elle commence à 27° de l'axe (`build.diagonalAngle`).
 Ce seuil va de 15° contre le bord du côté visé à 39° contre le bord opposé
@@ -113,9 +123,8 @@ toujours le coin.
 
 - Un **mur** sur le chemin arrête la visée : on construit alors devant, ou chez soi.
 - **Murs** : le mur juste devant passe toujours en premier. S'il est déjà posé, regarder en
-  diagonale propose le suivant sur la même ligne, pour élargir sa protection ; et dans une suite
-  de rampes, regarder tout droit propose celui du bout de la rampe suivante. Ces murs-là
-  demandent un clic (`Placement.singleClick`) : le clic maintenu ne pose que le mur de devant.
+  diagonale propose le suivant sur la même ligne, pour élargir sa protection. Il
+  demande un clic (`Placement.singleClick`) : le clic maintenu ne pose que le mur de devant.
 
 ### 4.3 Étage
 
@@ -133,7 +142,8 @@ toujours le coin.
 | Mur maintenu en tournant sur soi-même | Quatre murs autour de sa case |
 | Dans une boîte, lever un peu les yeux, toit | Toit sur la boîte |
 | Avancer en maintenant le clic, rampe en main | Chaque rampe prolonge la précédente |
-| Dans une suite de rampes, mur | Il se pose juste devant soi ; un second clic protège le bout de la rampe suivante |
+| Clic maintenu, sans bouger ni tourner | Une seule pièce, sauf après un repli (section 5) |
+| Dans une suite de rampes, mur | Il se pose juste devant soi. Pour protéger la rampe suivante, avancer dessus d'abord |
 | En haut d'une rampe : sauter, tourner d'un quart, mur, sol, rampe (« 90 ») | On monte d'un étage par tour, dans une seule case |
 
 ## 5. Validité d'une pose
@@ -152,7 +162,9 @@ pour un mur, à l'étage du dessous. Dans le vide, viser en diagonale en mainten
 donc la case de devant, puis celle du coin.
 
 Clic gauche : pose la pièce. Clic maintenu : pose en rafale toutes les 0,08 s
-(`build.turboDelay`). Un clic maintenu pendant une édition ne pose rien avant d'être relâché.
+(`build.turboDelay`). Après un repli, l'attente est de 0,25 s (`build.fallbackDelay`), pour qu'un
+simple clic ne pose pas deux pièces ; sauf pour un mur, dont les deux étages s'enchaînent.
+Un clic maintenu pendant une édition ne pose rien avant d'être relâché.
 
 ## 6. Appuis et effondrements (`Joints.ts`, `Structure.ts`)
 
@@ -251,12 +263,17 @@ orientation.
 
 | Action | Touche | Effet |
 |---|---|---|
-| Entrer en édition | **G** en visant sa pièce à 7 m au plus (`build.editReach`), même à travers un trou déjà édité | La pièce devient un plan bleu avec sa grille. |
+| Entrer en édition | **G** en regardant sa pièce, à 7 m au plus (`build.editReach`) | La pièce devient un plan bleu avec sa grille. |
 | Dessiner | **Clic gauche**, tuile par tuile ou en glissant | La première tuile du geste bascule, les suivantes prennent le même état. Le geste peut commencer hors de la pièce. |
 | Tourner un escalier | **R** | Un quart de tour. |
 | Valider | **G** | La pièce prend sa nouvelle forme. Une forme interdite est ignorée. |
 | Réinitialiser | **Clic droit** | La pièce redevient entière (à valider). |
 | Annuler | **Échap**, choisir une arme ou une pièce, ou s'éloigner | Rien ne change. |
+
+La pièce choisie est **celle qu'on voit** sous le réticule (`editTarget`). Un mur ou un sol édité
+se vise aussi à travers ses trous, pour pouvoir les refermer. Un escalier ou un toit édité se
+vise aussi dans le vide de sa case, mais seulement s'il n'y a rien d'autre à éditer : le sol à
+côté d'un demi-escalier passe avant lui.
 
 Couleur des tuiles :
 

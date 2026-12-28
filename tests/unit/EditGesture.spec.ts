@@ -3,7 +3,7 @@ import { CONFIG } from '../../app/game/config'
 import { floorSpec, rampSpec, roofSpec, wallSpec, type PieceSpec } from '../../app/game/build/BuildGrid'
 import { decodeRampRoute, maskOf, NO_EDIT, WALL_DOOR, WALL_WINDOW } from '../../app/game/build/Edit'
 import { createGesture, type EditGesture } from '../../app/game/build/EditGesture'
-import { editSurface, pickSurface, type SurfaceHit } from '../../app/game/build/EditSurface'
+import { editSurface, editTarget, pickSurface, type EditedPiece, type SurfaceHit } from '../../app/game/build/EditSurface'
 
 /** Clic maintenu passant par toutes ces tuiles. */
 function stroke(gesture: EditGesture, first: number, ...others: readonly number[]) {
@@ -212,5 +212,34 @@ describe('plan de dessin', () => {
 
   it('ignore un point hors de la pièce', () => {
     expect(aimAt(wallSpec(0, 0, 0, 0), 1.2, 0.5, { x: 2, y: 1.7, z: 3 }).found).toBe(false)
+  })
+})
+
+describe('pièce à éditer', () => {
+  const piece = (spec: PieceSpec): EditedPiece => ({ spec, surface: editSurface(spec) })
+  const floor = piece(floorSpec(0, 0, -1))
+  const ramp = piece(rampSpec(0, 0, -1, 0))
+  const wall = piece(wallSpec(0, 0, 0, 0))
+  const from = { x: 2.5, y: 1.7, z: 2.5 }
+  /** Regard vers le sol de la case de devant, à 5,3 m. */
+  const down = { x: 0, y: -1.7 / 5.28, z: -5 / 5.28 }
+  const target = (seen: EditedPiece | null, ...edited: readonly EditedPiece[]) => editTarget(seen, edited, from, down, 5.2)
+
+  it('est celle qu\'on voit : le sol passe avant le vide d\'un escalier ou d\'un toit édité', () => {
+    expect(target(floor, ramp)).toBe(floor)
+    expect(target(floor, piece(roofSpec(0, 0, -1)))).toBe(floor)
+    expect(target(ramp, ramp)).toBe(ramp)
+  })
+
+  it('se trouve dans le vide de sa case quand il n\'y a rien d\'autre à éditer', () => {
+    expect(target(null, ramp)).toBe(ramp)
+    expect(target(null)).toBeNull()
+  })
+
+  it('est le mur ou le sol dont on vise le trou, le plus proche d\'abord', () => {
+    expect(target(floor, wall)).toBe(wall)
+    expect(target(null, floor, wall)).toBe(wall)
+    // Hors de portée, derrière ce qu'on voit.
+    expect(editTarget(floor, [wall], from, down, 2)).toBe(floor)
   })
 })

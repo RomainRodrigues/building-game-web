@@ -227,7 +227,11 @@ export function roofSpec(cx: number, level: number, cz: number): PieceSpec {
  *    coin, ou dans la sienne si rien d'autre n'est à portée ;
  *  - étage : celui du joueur, au-dessus en regardant vers le haut. Sur la moitié haute
  *    d'une rampe (ou en sautant dessus), on construit déjà à l'étage suivant ;
- *  - une rampe posée depuis une rampe de même sens la prolonge.
+ *  - une rampe posée depuis une rampe de même sens la prolonge, dès que le regard passe
+ *    par-dessus son sommet.
+ *
+ * On ne construit jamais deux cases plus loin d'un coup : pour poser la pièce suivante, il faut
+ * avancer sur celle qu'on vient de poser.
  */
 export function computePlacement(type: PieceType, aim: BuildAim, lookup: PieceLookup): Placement {
   const sight = sightOf(aim)
@@ -236,8 +240,7 @@ export function computePlacement(type: PieceType, aim: BuildAim, lookup: PieceLo
     case 'ramp': return placeRamp(aim, sight, lookup)
     case 'floor': {
       const level = slabLevel(aim, CONFIG.build.upPitch)
-      const cells = targetCells(aim, sight, level, lookup, (cell) => lookup(floorSpec(cell[0], level, cell[1]).key) !== undefined)
-      return placement(cells.map(([x, z]) => floorSpec(x, level, z)))
+      return placement(targetCells(aim, sight, level, lookup).map(([x, z]) => floorSpec(x, level, z)))
     }
     case 'roof': {
       const level = slabLevel(aim, CONFIG.build.roofUpPitch)
@@ -293,11 +296,8 @@ function placement([spec, ...fallbacks]: readonly PieceSpec[], singleClick = fal
 /**
  * Cases visées par un sol, une rampe ou un toit : la meilleure, puis les replis, de la plus
  * lointaine à celle du joueur. Un mur sur le chemin arrête la visée.
- * @param isFull Vrai si une case a déjà la pièce : on avance alors, même depuis le fond de la sienne.
  */
-function targetCells(
-  aim: BuildAim, sight: Sight, level: number, lookup: PieceLookup, isFull: (cell: Cell) => boolean = () => false,
-): readonly Cell[] {
+function targetCells(aim: BuildAim, sight: Sight, level: number, lookup: PieceLookup): readonly Cell[] {
   const { cell, facing, side, diagonal, edge, sideEdge, forward, lateral } = sight
   const walled = ([x, z]: Cell, dir: Dir) => lookup(wallSpec(x, level, z, dir).key) !== undefined
   const front = neighbor(cell, facing)
@@ -305,9 +305,9 @@ function targetCells(
   // En longeant un côté, le regard le franchit avant le bord avant.
   const sideFirst = sideEdge * forward < edge * lateral
 
-  const near = isFull(cell) || CONFIG.build.aimReach * Math.cos(aim.pitch) > edge
+  const near = reachesEdge(aim, sight)
   // Un mur latéral arrête le regard, mais ne ferme pas le passage devant.
-  const clear = isFull(cell) || (sideFirst && walled(cell, side)) || aim.clearance * forward > edge
+  const clear = (sideFirst && walled(cell, side)) || aim.clearance * forward > edge
   const ahead = near && clear && !walled(cell, facing)
   if (!diagonal || !near) return ahead ? [front, cell] : [cell]
 
@@ -318,22 +318,25 @@ function targetCells(
   return ahead ? [front, cell] : [cell]
 }
 
-function placeWall(aim: BuildAim, { cell, facing, side, diagonal, edge, forward }: Sight, lookup: PieceLookup): Placement {
-  const eyeY = aim.feet.y + EYE_HEIGHT
-  const distance = Math.min(aim.clearance, edge / Math.max(forward, EPSILON))
-  const level = clampLevel(aim, Math.floor((eyeY + Math.sin(aim.pitch) * distance) / H))
+/** Le bord avant de sa case est-il à portée ? */
+function reachesEdge(aim: BuildAim, { edge }: Sight) {
+  return CONFIG.build.aimReach * Math.cos(aim.pitch) > edge
+}
+
+/** Étage que le regard atteint à l'aplomb du bord avant, ou là où un obstacle l'arrête. */
+function levelAtEdge({ feet, pitch, clearance }: BuildAim, { edge, forward }: Sight) {
+  const distance = Math.min(clearance, edge / Math.max(forward, EPSILON))
+  return Math.floor((feet.y + EYE_HEIGHT + Math.sin(pitch) * distance) / H)
+}
+
+function placeWall(aim: BuildAim, sight: Sight, lookup: PieceLookup): Placement {
+  const { cell, facing, side, diagonal } = sight
+  const level = clampLevel(aim, levelAtEdge(aim, sight))
   const wallAt = ([x, z]: Cell, at: number, dir = facing) => wallSpec(x, at, z, dir)
   const own = wallAt(cell, level)
-  if (lookup(own.key)) {
-    // Le mur de devant est déjà là : on l'élargit vers le côté regardé, sauf depuis une boîte.
-    if (diagonal && !lookup(wallAt(cell, level, side).key)) return placement([wallAt(neighbor(cell, side), level)], true)
-    // Dans une suite de rampes, on protège ensuite le bout de la suivante.
-    const climbs = ([x, z]: Cell, at: number) => {
-      const piece = lookup(volumeKey(x, at, z))
-      return piece?.type === 'ramp' && piece.dir === facing
-    }
-    const next = neighbor(cell, facing)
-    if (climbs(cell, level - 1) && climbs(next, level)) return placement([wallAt(next, level)], true)
+  // Le mur de devant est déjà là : on l'élargit vers le côté regardé, sauf depuis une boîte.
+  if (diagonal && lookup(own.key) && !lookup(wallAt(cell, level, side).key)) {
+    return placement([wallAt(neighbor(cell, side), level)], true)
   }
   // Rien pour le porter : le mur du dessous d'abord, qui portera celui-ci.
   return placement(level === 0 ? [own] : [own, wallAt(cell, level - 1)])
@@ -345,6 +348,8 @@ function placeRamp(aim: BuildAim, sight: Sight, lookup: PieceLookup): Placement 
   const playerLevel = levelOf(aim.feet.y)
   const under = lookup(volumeKey(cell[0], playerLevel, cell[1]))
   if (under?.type === 'ramp' && under.dir === dir && dir === facing) {
+    // Trop bas sur la rampe, ou regard plus bas que son sommet : c'est encore elle qu'on vise.
+    if (!reachesEdge(aim, sight) || levelAtEdge({ ...aim, clearance: Infinity }, sight) <= playerLevel) return placement([under])
     const next = neighbor(cell, facing)
     const cells = diagonal ? [neighbor(next, side), next] : [next]
     return placement(cells.map(([x, z]) => rampSpec(x, playerLevel + 1, z, dir)))

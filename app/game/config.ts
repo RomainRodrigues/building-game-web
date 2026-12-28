@@ -112,6 +112,8 @@ export const CONFIG = {
     railThickness: 0.16,
     /** Délai entre deux poses quand on maintient le clic (turbo build). */
     turboDelay: 0.08,
+    /** Même délai après un repli (la pièce voulue n'avait pas d'appui) : plus long qu'un clic. */
+    fallbackDelay: 0.25,
     /**
      * Portée de pose des sols, rampes et toits : à plus de cette distance du bord avant de
      * sa case, le joueur construit dans sa propre case.

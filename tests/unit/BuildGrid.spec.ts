@@ -122,14 +122,14 @@ describe('computePlacement', () => {
     })
   })
 
-  it('dans une suite de rampes, un mur se pose d\'abord devant soi, puis au bout de la suivante', () => {
+  it('dans une suite de rampes, un mur se pose devant soi, jamais au bout de la suivante', () => {
     const ramps = [rampSpec(0, 0, 0, 0), rampSpec(0, 1, -1, 0)]
     const front = wallSpec(0, 1, 0, 0)
     // Où qu'on soit sur sa rampe, en regardant vers le haut.
     for (const [z, y] of [[0.5, 3.8], [2.5, 2.1], [4, 0.9]] as const) {
       const looking = { feet: at(z, y), pitch: 0.45 }
-      expect(place('wall', looking, world(...ramps))).toMatchObject({ spec: { key: front.key }, singleClick: false })
-      expect(place('wall', looking, world(...ramps, front))).toMatchObject({ spec: { key: wallSpec(0, 1, -1, 0).key }, singleClick: true })
+      expect(place('wall', looking, world(...ramps)).spec.key).toBe(front.key)
+      expect(place('wall', looking, world(...ramps, front)).spec.key).toBe(front.key)
     }
   })
 
@@ -151,10 +151,11 @@ describe('computePlacement', () => {
       })
     })
 
-    it('avance si sa case a déjà un sol, sauf derrière un mur', () => {
+    it('ne part pas vers la case suivante sans avancer sur le sol posé', () => {
       const floor = floorSpec(0, 0, 0)
-      expect(place('floor', { feet: at(4.5) }, world(floor)).spec.key).toBe(floorSpec(0, 0, -1).key)
-      expect(place('floor', { feet: at(4.5) }, world(floor, wallSpec(0, 0, 0, 0))).spec.key).toBe(floor.key)
+      expect(place('floor', { feet: at(4.5) }, world(floor)).spec.key).toBe(floor.key)
+      expect(place('floor', { feet: at(3) }, world(floor)).spec.key).toBe(floorSpec(0, 0, -1).key)
+      expect(place('floor', { feet: at(3) }, world(floor, wallSpec(0, 0, 0, 0)))).toMatchObject({ spec: { key: floor.key } })
     })
 
     it('se pose au-dessus de la tête en levant les yeux, ou sur la moitié haute d\'une rampe', () => {
@@ -201,13 +202,30 @@ describe('computePlacement', () => {
       expect(place('ramp', { rotation: 1 }).spec).toMatchObject({ key: rampSpec(0, 0, -1, 0).key, dir: 1 })
     })
 
-    it.each([4.9, 3, 1, 0.1])('prolonge la rampe qu\'on monte, à %f m du bord', (z) => {
+    describe('prolonge la rampe qu\'on monte', () => {
       const current = rampSpec(0, 0, 0, 0)
-      const next = place('ramp', { feet: at(z, (T - z) * (H / T) + 0.1), clearance: 2.2 }, world(current)).spec
-      expect(next.key).toBe(rampSpec(0, 1, -1, 0).key)
-      const graph = new StructureGraph()
-      graph.add(current)
-      expect(graph.isSupported(next)).toBe(true)
+      const next = rampSpec(0, 1, -1, 0)
+      /** Rampe proposée à `z` mètres du haut, en regardant à `pitch` radians. */
+      const from = (z: number, pitch: number) =>
+        place('ramp', { feet: at(z, (T - z) * (H / T) + 0.1), pitch, clearance: 2.2 }, world(current)).spec.key
+
+      it('quand le regard passe par-dessus son sommet', () => {
+        for (const z of [2, 0.8, 0.1]) expect(from(z, 0)).toBe(next.key)
+        const graph = new StructureGraph()
+        graph.add(current)
+        expect(graph.isSupported(next)).toBe(true)
+      })
+
+      it('plus tôt en levant les yeux, plus tard en les baissant', () => {
+        expect(from(3, 0)).toBe(current.key)
+        expect(from(3, 0.3)).toBe(next.key)
+        expect(from(2, -0.4)).toBe(current.key)
+        expect(from(0.5, -0.4)).toBe(next.key)
+      })
+
+      it('jamais depuis le bas, même en levant les yeux', () => {
+        for (const pitch of [-0.3, 0, 0.3, 0.6, 1]) expect(from(4.5, pitch)).toBe(current.key)
+      })
     })
 
     it('tourne à l\'étage suivant dans la même case en sautant en haut d\'une rampe ("90")', () => {

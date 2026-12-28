@@ -4,7 +4,7 @@ import { PASSABLE_GROUPS, STATIC_ONLY, type RAPIER, type RapierModule } from '..
 import { computePlacement, type BuildAim, type PieceSpec, type PieceType, type Vec3 } from './BuildGrid'
 import { StructureGraph, type Collapse } from './Structure'
 import { decodeRampRoute, doorColumn, isValidEdit, NO_EDIT, rampExitDir, type EditCode } from './Edit'
-import { editSurface, pickSurface, type EditSurface, type SurfaceHit } from './EditSurface'
+import { editSurface, editTarget, pickSurface, type EditSurface, type SurfaceHit } from './EditSurface'
 import { growthOver, MATERIALS, maxHpOf, type MaterialType } from './materials'
 import { doorAngle, doorLeaf, doorLeafShape, doorRect, isAlongX, panelPoint, pieceShapes, type DoorState } from './PieceShapes'
 import { createModelGeometry, createShapeCollider, createShapeGeometry } from './pieceGeometry'
@@ -62,6 +62,8 @@ export interface BuildPreview {
   readonly valid: boolean
   /** À poser d'un clic : le clic maintenu ne le pose pas. */
   readonly singleClick: boolean
+  /** Vrai si `spec` remplace l'emplacement voulu, qui n'a pas d'appui. */
+  readonly isFallback: boolean
 }
 
 /** Volume simple d'une forme de pièce, et ses arêtes. */
@@ -199,7 +201,7 @@ export class BuildSystem {
     const found = occupied ? undefined : [wanted, ...fallbacks].find((candidate) => this.canPlace(candidate))
     const spec = found ?? wanted
     const valid = affordable && found !== undefined
-    this._preview = { spec, valid, singleClick }
+    this._preview = { spec, valid, singleClick, isFallback: spec !== wanted }
     // Emplacement déjà construit : rien à montrer.
     this.ghost.visible = !occupied
     const { solid, edges } = this.blueprintOf(spec, NO_EDIT)
@@ -261,21 +263,13 @@ export class BuildSystem {
     return hit ? this.pieceOfCollider(hit.collider.handle) : null
   }
 
-  /**
-   * Pièce de `owner` à éditer dans l'axe du regard. Une pièce déjà éditée se vise aussi à
-   * travers ses trous : sinon on ne pourrait pas refermer une porte en la regardant.
-   */
+  /** Pièce de `owner` à éditer dans l'axe du regard (voir `editTarget`). */
   editableAlongRay(origin: THREE.Vector3, dir: THREE.Vector3, maxDistance: number, owner: OwnerId): PieceView | null {
     const hit = this.castStatic(origin, dir, maxDistance)
-    let found = hit ? this.pieceOfCollider(hit.collider.handle) : null
-    let nearest = hit?.timeOfImpact ?? maxDistance
-    for (const piece of this.pieces.values()) {
-      if (piece.owner !== owner || piece.edit === NO_EDIT || piece.doomed) continue
-      if (!pickSurface(piece.surface, origin, dir, nearest, this.surfaceHit)) continue
-      nearest = this.surfaceHit.distance
-      found = piece
-    }
-    return found?.owner === owner && !found.doomed ? found : null
+    const canEdit = (piece: Piece) => piece.owner === owner && !piece.doomed
+    const seen = hit ? this.byCollider.get(hit.collider.handle) : undefined
+    const edited = [...this.pieces.values()].filter((piece) => canEdit(piece) && piece.edit !== NO_EDIT)
+    return editTarget(seen && canEdit(seen) ? seen : null, edited, origin, dir, hit?.timeOfImpact ?? maxDistance)
   }
 
   /** Porte visée, ouverte ou fermée : on vise l'ouverture, pas le battant. */
